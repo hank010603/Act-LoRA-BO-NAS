@@ -1,114 +1,236 @@
-# Act-LoRA Informed Bayesian Optimization for Layer-wise NAS (v3)
+# Act-LoRA Informed Bayesian Optimization for Layer-wise LoRA NAS (v4.2)
 
-結合 **Act-LoRA（激活範數引導）** 與 **Bayesian Optimization（貝葉斯優化）** 的神經架構搜索（NAS）工具，專為大語言模型的低秩適配（LoRA）設計。核心理念：不盲目搜索，先「體檢」再「優化」。
+Act-LoRA BO-NAS v4.2 is a parameter-efficient fine-tuning framework that combines Activation-Guided LoRA (Act-LoRA) and Bayesian Optimization (BO) to automatically discover task-specific layer-wise rank allocations for Transformer models.
 
----
-
-## 🌟 核心特性
-
-### 為什麼不直接用 AdaLoRA？
-
-傳統 AdaLoRA 雖然能動態剪枝，但在以下情境下存在問題：
-
-- **短訓練步數**（< 2000 steps）：rank pruning 過激，`ranknum` 歸零，模型輸出退化成隨機猜測
-- **PEFT 0.7.x 版本**：`save_pretrained` 在 rank_pattern key 格式不一致時 crash
-- **搜索階段**：不需要動態剪枝，固定 rank 的 LoRA 就能正確評估超參數的相對優劣
-
-本專案的解法：搜索階段用 **LoRA**（穩定、可評估），正式訓練也用 **LoRA**（搭配 Act-LoRA 先驗決定的最佳 rank），完整跑通整個流程。
+Unlike conventional LoRA methods that assign a uniform rank to all layers, the proposed framework first analyzes layer activation statistics to estimate layer importance, then uses Bayesian Optimization to search for optimal rank allocations across lower, middle, and upper Transformer layers. The discovered layer-wise rank pattern is finally injected into the full training stage, enabling efficient adaptation with fewer trainable parameters.
 
 ---
 
-## 📊 實驗基準對照表 (Benchmark Results)
+## 🌟 Key Features
 
-本框架在不同規模與複雜度的 GLUE 基準任務上均表現出極高的參數效率，**平均將可訓練引數控制在 0.16% 以下**：
+### Why Not Just Use AdaLoRA?
 
-| 資料集 (Dataset) | 任務類型 | 訓練集規模 | 可訓練引數佔比 | 本文方法 (Ours) | Baseline (AdaLoRA) | 準確率差距 | 參數節省 (Saving) |
-| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **SST-2** | 單句情感 | ~6.7 萬筆 | 0.1514% | **92.66%** | 96.0% | -0.04% | 5.21% |
-| **MNLI** | 雙句推理 | ~39 萬筆 | 0.1522% | **88.20%** | 89.9% | -4.50% | 4.69% |
-| **QQP** | 雙句重複 | ~36 萬筆 | 0.1514% | **87.73%** | 92.1% | -4.97% | 5.21% |
-| **QNLI** | 問答推理 | ~10 萬筆 | 0.1709% | **85.80%** | 93.70% | -6.90% | **36.46%** |
+Traditional AdaLoRA dynamically prunes ranks during training, but several issues arise:
 
-### 💡 核心研究洞察
-* **自適應架構發現**：系統在 QNLI 任務中展現了驚人的自適應能力，自動發現了 `4/6/5` 的層級配置，並達成 **36.46% 的參數壓縮率**，驗證了 Act-LoRA 系統在面對不同任務類型時，能主動調整模型複雜度以應對資源限制。
-* **極致效率指標**：QNLI 實驗創下了 **0.004578 (Acc / 1K trainable params)** 的最高效率紀錄，展示了本系統在邊緣裝置部署場景下的優異潛力。
+* Rank collapse under short training schedules (<2000 steps)
+* PEFT compatibility issues with rank pattern serialization
+* Dynamic pruning introduces instability during hyperparameter search
+* Search-stage evaluation becomes noisy and difficult to reproduce
+
+This project instead adopts:
+
+1. **Act-LoRA Prior Generation**
+2. **Bayesian Optimization Search**
+3. **Layer-wise Rank Allocation**
+4. **Phase-3 Rank Injection**
+5. **Final LoRA Fine-Tuning**
+
+This provides a stable and reproducible NAS pipeline for parameter-efficient fine-tuning.
 
 ---
 
-## 📐 系統架構
+## 📐 Framework Overview
 
+```text
+Phase 0: Activation Profiling (Act-LoRA)
+└─ Collect layer-wise activation norms
 
+Phase 1: Prior Generation
+└─ Generate rank priors from activation statistics
+
+Phase 2: Bayesian Optimization Search
+└─ Search:
+    - rank allocation
+    - learning rate
+    - alpha
+    - dropout
+
+Phase 3: Layer-wise Rank Injection
+└─ Inject discovered rank pattern
+
+Phase 4: Final LoRA Training
+└─ Train final model using searched architecture
 ```
 
-Phase 0: Act-LoRA 體檢
-└─ 捕捉每層 [CLS] token 的 L2 Activation Norm
-Phase 1: Warm Start 注入
-└─ 根據先驗配置初始 Optuna，加速收斂
-Phase 2: Bayesian Optimization 搜索（LoRA）
-└─ TPE Sampler 搜索最佳 rank/lr/alpha
-Phase 3: 正式訓練（LoRA + Informed Rank）
-└─ 差異化學習率（Classifier ×15）確保高效收斂
+---
 
+## 🔬 Core Contributions
+
+* Activation-guided rank initialization
+* Bayesian Optimization for LoRA architecture search
+* Layer-wise Transformer rank allocation
+* Task-aware rank budget scheduling
+* Phase-3 rank pattern injection
+* Efficient GLUE benchmark adaptation
+
+---
+
+## 📊 Experimental Results
+
+Model:
+
+```text
+microsoft/deberta-v3-base
+```
+
+### GLUE Benchmark Results
+
+| Task  | Metric   |  Ours | Baseline | Difference |
+| ----- | -------- | ----: | -------: | ---------: |
+| SST-2 | Accuracy | 94.95 |    96.00 |      -1.05 |
+| QNLI  | Accuracy | 93.45 |    93.70 |      -0.25 |
+| MRPC  | F1       | 89.95 |    90.20 |      -0.25 |
+| CoLA  | MCC      | 67.49 |    68.50 |      -1.01 |
+| RTE   | Accuracy | 82.67 |    87.50 |      -4.83 |
+
+---
+
+## 📈 Layer-wise Rank Patterns
+
+### SST-2
+
+```text
+5 / 2 / 8
+```
+
+### QNLI
+
+```text
+3 / 3 / 6
+```
+
+### MRPC
+
+```text
+2 / 2 / 11
+```
+
+### CoLA
+
+```text
+5 / 5 / 9
+```
+
+### RTE
+
+```text
+12 / 4 / 11
 ```
 
 ---
 
-## 🛠️ 環境需求與安裝
+## 💡 Research Findings
 
-### 環境安裝
-```powershell
+### Observation 1
+
+Across most GLUE tasks, Bayesian Optimization consistently allocates larger LoRA ranks to upper Transformer layers.
+
+```text
+Upper Layers > Middle Layers
+```
+
+This suggests that task-specific adaptation is concentrated in higher-level semantic representations.
+
+### Observation 2
+
+Activation-guided priors provide a strong initialization signal.
+
+For SST-2:
+
+```text
+Prior:
+4 / 4 / 8
+
+BO Result:
+5 / 2 / 8
+```
+
+The searched architecture remains close to the activation-derived prior.
+
+### Observation 3
+
+Low-resource tasks exhibit different behavior.
+
+For RTE:
+
+```text
+12 / 4 / 11
+```
+
+The optimizer converges to a U-shaped allocation pattern, emphasizing lower and upper layers while aggressively compressing middle layers.
+
+---
+
+## 🚀 Installation
+
+```bash
 conda create -n adalora_v4 python=3.10 -y
 conda activate adalora_v4
-Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process
-.\install_adalora_clean_v4.ps1
 
-```
-
-### 離線模式（防止網路超時）
-
-```powershell
-$env:TRANSFORMERS_OFFLINE = "1"
-$env:HF_DATASETS_OFFLINE = "1"
-$env:HF_HUB_OFFLINE = "1"
-
+pip install -r requirements.txt
 ```
 
 ---
 
-## 🚀 使用方式
+## 🚀 Run Single Task
 
-```powershell
-python run_bo_nas_search_v3.py `
-  --model_name "microsoft/deberta-v3-base" `
-  --task_name "qnli" `
-  --use_adalora `
-  --n_trials 5 `
-  --eval_steps 1200 `
-  --use_gpu `
-  --local_files_only
-
+```bash
+python run_bo_nas_search_v4_2_layerwise_search.py \
+  --model_name microsoft/deberta-v3-base \
+  --task_name qnli \
+  --use_gpu
 ```
 
 ---
 
-## 📁 檔案結構
+## 🚀 Run Multiple Tasks
 
+```bash
+chmod +x run_deberta_v4_multi.sh
+./run_deberta_v4_multi.sh
 ```
-AdaLoRA/
-├── run_bo_nas_search_v3.py      # 主程式
-├── bo_nas_results_v3/           # 實驗數據與 Checkpoints
-└── README.md
-
-```
-
-## 📝 已知限制
-
-* PEFT 0.7.1 於 rank_pattern 儲存時有相容性限制，目前正式訓練階段採用固定 Rank 的 LoRA。
-* 離線模式強烈建議設定，以避免 Hugging Face 預設請求導致的 Timeout。
 
 ---
 
-## 🔗 參考資料
+## 📁 Project Structure
 
-* [AdaLoRA: Adaptive Budget Allocation](https://arxiv.org/abs/2303.10512)
-* [Act-LoRA: Activation-Guided LoRA Rank Selection](https://arxiv.org/abs/2310.11454)
+```text
+Act-LoRA-BO-NAS/
+│
+├── run_bo_nas_search_v4_2_layerwise_search.py
+├── run_deberta_v4_multi.sh
+├── README.md
+│
+├── results/
+│   ├── sst2.json
+│   ├── qnli.json
+│   ├── mrpc.json
+│   ├── cola.json
+│   └── rte.json
+│
+└── output/
+```
+
+---
+
+## 🔮 Future Work
+
+* Multi-seed statistical evaluation
+* MNLI benchmark experiments
+* QQP benchmark experiments
+* Random Prior vs Act-LoRA Prior ablation study
+* Multi-objective Bayesian Optimization
+* Dynamic rank allocation during training
+
+---
+
+## 📚 References
+
+AdaLoRA:
+https://arxiv.org/abs/2303.10512
+
+Act-LoRA:
+https://arxiv.org/abs/2310.11454
+
+LoRA:
+https://arxiv.org/abs/2106.09685

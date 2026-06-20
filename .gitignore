@@ -24,3 +24,25 @@ wandb/
 .cache/
 cache/
 datasets/
+# ==================================================
+# Act-LoRA BO-NAS v4.2
+# Keep experiment metadata
+# ==================================================
+
+# Model weights
+*.safetensors
+
+# Tokenizer files
+tokenizer.json
+spm.model
+
+# Temporary outputs
+bo_temp/
+
+# Optional
+*.onnx
+*.tflite
+# old experiments
+bo_nas_results_v3(0)/
+bo_nas_results_v4/
+bo_nas_results_v4_deberta_sst2/

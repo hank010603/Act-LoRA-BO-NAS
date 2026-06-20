@@ -1,49 +1,37 @@
 #!/usr/bin/env python
 """
-AdaLoRA + Bayesian Optimization NAS  ── v3  (Act-LoRA Informed Prior)
+AdaLoRA + Bayesian Optimization NAS  ── v4.2  (Layer-wise Search + Phase 3 Injection)
 ═══════════════════════════════════════════════════════════════════════
-核心新增：Act-LoRA 激活範數先驗測量
-───────────────────────────────────────────────────────────────────────
-v3 vs v2 的核心改動：
+v4 vs v3 的三個核心改動：
 
-[Phase 0]  激活範數測量（Act-LoRA 體檢）
+[改動一]  Task-Aware Rank Budget
   ┌─────────────────────────────────────────────────────────────────┐
-  │  在 BO 搜索開始之前，先對 frozen 的 base model 跑一次推論，     │
-  │  記錄每一層 attention 輸出的激活範數（L2 norm）。               │
-  │  範數大 → 該層對 task 更重要 → 應給更多 rank 預算。            │
+  │  不同 task 的資料量與難度差異大，使用同一個 r_budget_total=64   │
+  │  會導致 CoLA/QNLI 被過度壓縮。                                  │
+  │  改為根據 task 自動覆蓋 budget，小資料集給更大的 rank 預算。    │
+  │  同時把 per-layer rank 最小值從 2 提升到 4。                    │
   └─────────────────────────────────────────────────────────────────┘
 
-[Phase 1]  Act-LoRA Prior → BO 搜索空間的初始猜測（warm start）
+[改動二]  Task-Aware Epochs / EvalSteps / Label Smoothing
   ┌─────────────────────────────────────────────────────────────────┐
-  │  根據測量結果，將 12 層分為 3 個重要性等級：                    │
-  │    high  (top 33% 範數) → 給較大的 rank 搜索中心               │
-  │    mid                  → 中等 rank                            │
-  │    low   (bot 33% 範數) → 給較小的 rank                        │
-  │  用 study.enqueue_trial() 把這個「有根據的猜測」作為             │
-  │  第一個 trial，讓 TPE surrogate 從好的位置開始，而非純隨機。    │
+  │  CoLA (8K) 跑 5 epochs 只有 ~1250 steps，嚴重不足。             │
+  │  改為小資料集自動增加 epochs（CoLA→20, RTE→20）。               │
+  │  搜索階段 eval_steps 也 task-aware，讓 BO 看到收斂的 proxy。    │
+  │  CoLA/RTE/MRPC 關閉 label_smoothing（標籤分佈不均時有害）。     │
   └─────────────────────────────────────────────────────────────────┘
 
-[Phase 2]  BO 搜索（TPE Sampler + MedianPruner）
-  同 v2，但搜索空間的上下界也根據先驗測量自動收窄：
-  - 若先驗顯示各層差異小（std/mean < 0.15）→ 三區間 rank 差縮小
-  - 若先驗顯示各層差異大                   → 允許更大的 rank span
-
-[Phase 3]  正式訓練
-  使用 BO 找到的 best_config + per-layer rank_pattern
-
-修復（來自 v2）：
-  ✅ rank_pattern 值改為 list[int]（修正 PEFT 0.7.1 TypeError）
-  ✅ lr 範圍 5e-6 ~ 8e-5
-  ✅ orth_reg_weight 0.1
-  ✅ 詳細參數量印出
+[改動三]  相對 Penalty 函數
+  ┌─────────────────────────────────────────────────────────────────┐
+  │  原本絕對 penalty = params/100K × 0.01，對 294K params ≈ 0.03，│
+  │  佔 accuracy 的 3%，導致 BO 過度偏向小 rank（QNLI 壓縮 36%）。 │
+  │  改為只懲罰超出 baseline 的超額部分，係數降為 0.05。            │
+  └─────────────────────────────────────────────────────────────────┘
 """
 
 import sys, os
 
-# 強制離線模式，避免 transformers 4.40 在每次 from_pretrained 時做網路檢查
-# 即使傳了 local_files_only=True，4.40 版本仍可能觸發 has_file() 網路請求
-os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "0")
+os.environ.setdefault("HF_DATASETS_OFFLINE", "0")
 
 loralib_path = os.path.join(os.path.dirname(__file__), 'loralib')
 if loralib_path in sys.path:
@@ -52,7 +40,7 @@ if 'loralib' in sys.modules:
     del sys.modules['loralib']
 
 print("=" * 80)
-print("🔧 Import Configuration  [v3 — Act-LoRA Informed Prior]")
+print("🔧 Import Configuration  [v4.2 — Layer-wise Search + Phase 3 Injection]")
 print("=" * 80)
 
 import logging, json, gc
@@ -76,6 +64,7 @@ from transformers import (
     TrainingArguments,
     default_data_collator,
     set_seed,
+    get_cosine_schedule_with_warmup,
 )
 from transformers.trainer_callback import TrainerControl, TrainerState
 
@@ -95,26 +84,74 @@ try:
 except ImportError as e:
     print(f"❌ PEFT not found: {e}"); sys.exit(1)
 
-# ── 版本旗標（三個修復使用）────────────────────────────────────────────────
 from packaging import version as _ver
 PEFT_VERSION      = _ver.parse(peft.__version__)
 TORCH_VERSION     = _ver.parse(torch.__version__.split("+")[0])
-PEFT_HAS_BUG      = PEFT_VERSION < _ver.parse("0.6.0")   # 修復 A：peft<0.6 bug
-TORCH_SVD_UNSAFE  = TORCH_VERSION < _ver.parse("2.0.0")  # 修復 B：torch<2.0 SVD
-
-# ⚠️  PEFT 0.7.1 的 AdaLoraModel.forward() 強制檢查 orth_reg_weight > 0
-# 設為 0.0 會讓每次 forward pass raise ValueError，
-# 在 Trainer 的 try/except 裡被靜默吃掉 → loss 永遠不更新 → acc 永遠 0.5092
-# 修復：永遠使用正值，torch<2.0 用較小的 0.01 降低 SVD 不穩定風險
+PEFT_HAS_BUG      = PEFT_VERSION < _ver.parse("0.6.0")
+TORCH_SVD_UNSAFE  = TORCH_VERSION < _ver.parse("2.0.0")
 SAFE_ORTH_REG_WEIGHT = 0.01 if TORCH_SVD_UNSAFE else 0.1
 
 print(f"{'⚠️' if PEFT_HAS_BUG    else '✅'} PEFT Bug Guard : "
       f"{'ACTIVE (peft<0.6.0)' if PEFT_HAS_BUG else 'Not needed'}")
 print(f"✅ Orth Reg Weight: {SAFE_ORTH_REG_WEIGHT} "
       f"({'reduced for torch<2.0' if TORCH_SVD_UNSAFE else 'standard'})")
-
 print("=" * 80 + "\n")
+
 logger = logging.getLogger(__name__)
+
+# ═════════════════════════════════════════════════════════════════════════════
+# ★ 改動一 & 二：Task-Aware 設定表
+# ═════════════════════════════════════════════════════════════════════════════
+
+# 改動一：各 task 的 rank 預算
+# 小資料集 / 複雜推理任務給更多 rank，避免過度壓縮
+TASK_RANK_BUDGET = {
+    "cola":  128,   # 8K 筆，語法判斷需要更高 capacity
+    "rte":   128,   # 2.5K 筆
+    "mrpc":  96,    # 3.7K 筆
+    "stsb":  96,    # 回歸任務
+    "qnli":  96,    # 複雜問答推理，不能壓太兇
+    "sst2":  64,    # 目前跑得好，維持
+    "mnli":  64,
+    "qqp":   64,
+}
+
+# 改動二A：各 task 的正式訓練 epochs
+# 小資料集需要更多 epoch 才能充分收斂
+TASK_EPOCHS = {
+    "cola":  20,
+    "rte":   20,
+    "mrpc":  15,
+    "stsb":  10,
+    "qnli":  8,
+    "sst2":  5,
+    "mnli":  5,
+    "qqp":   5,
+}
+
+# 改動二B：各 task 的 BO 搜索 eval_steps
+# 小資料集搜索階段也需要更多 steps，否則 BO 看到未收斂的假 fitness
+TASK_EVAL_STEPS = {
+    "cola":  2000,
+    "rte":   2000,
+    "mrpc":  1500,
+    "stsb":  1200,
+    "qnli":  1200,
+    "sst2":  800,
+    "mnli":  800,
+    "qqp":   800,
+}
+
+# 改動二C：label smoothing 黑名單
+# CoLA 標籤分佈不均 (~70% 正例)，RTE/MRPC 資料太少，smoothing 會干擾邊界學習
+NO_LABEL_SMOOTHING_TASKS = {"cola", "rte", "mrpc"}
+
+# 改動三：各 task 的 baseline 參數量（AdaLoRA 論文數字）
+TASK_BASELINE_PARAMS = {
+    "sst2": 294912, "mnli": 294912, "mrpc": 294912,
+    "qqp":  294912, "qnli": 294912, "rte":  294912,
+    "cola": 294912, "stsb": 294912,
+}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Task helpers
@@ -185,14 +222,6 @@ class ActivationNormMeasurer:
     3. 用 hook 捕捉每一層 attention 輸出的 L2 norm
     4. 對所有樣本取平均，得到每層的「重要性分數」
     5. 根據分數自動分配 rank 建議（high/mid/low）
-
-    回傳 LayerImportance:
-      layer_norms   : list[float]  — 每層的平均激活範數（長度 = num_layers）
-      layer_ranks   : list[int]    — 根據範數建議的 per-layer rank
-      prior_r_bottom: int          — 底層建議 rank（供 BO 搜索空間收窄用）
-      prior_r_middle: int          — 中層建議 rank
-      prior_r_top   : int          — 頂層建議 rank
-      diversity     : float        — 各層重要性差異程度（std/mean）
     """
 
     def __init__(
@@ -200,11 +229,11 @@ class ActivationNormMeasurer:
         model_name:      str,
         task_name:       str,
         tokenizer,
-        probe_dataset,            # 用來做 forward pass 的小樣本 dataset
+        probe_dataset,
         device:          torch.device,
         num_layers:      int,
         n_probe_samples: int  = 256,
-        r_budget_total:  int  = 64,   # 所有層的 rank 預算總和（用於比例分配）
+        r_budget_total:  int  = 64,
         local_files_only: bool = False,
     ):
         self.model_name       = model_name
@@ -217,26 +246,17 @@ class ActivationNormMeasurer:
         self.r_budget_total   = r_budget_total
         self.local_files_only = local_files_only
 
-    # ──────────────────────────────────────────────────────────────────────────
     def _register_hooks(self, model) -> tuple[list, list]:
-        """
-        對每一個 Transformer encoder layer 的輸出（LayerNorm 前）掛 hook，
-        記錄 batch 內每個樣本的輸出 L2 norm（取 [CLS] token 位置）。
-        """
         hooks   = []
-        records = defaultdict(list)   # layer_idx → list of norms
+        records = defaultdict(list)
 
         def make_hook(layer_idx):
             def hook_fn(module, input, output):
-                # output 可能是 tuple（如 DeBERTa attention output）
                 hidden = output[0] if isinstance(output, tuple) else output
-                # hidden shape: (batch, seq_len, hidden_dim)
-                # 取 [CLS] token（位置 0）的 L2 norm
-                cls_norm = hidden[:, 0, :].norm(dim=-1)   # (batch,)
+                cls_norm = hidden[:, 0, :].norm(dim=-1)
                 records[layer_idx].extend(cls_norm.detach().cpu().tolist())
             return hook_fn
 
-        # 嘗試各種 DeBERTa / BERT 的 layer 存取路徑
         encoder_layers = None
         for attr_path in [
             "deberta.encoder.layer",
@@ -265,11 +285,7 @@ class ActivationNormMeasurer:
 
         return hooks, records
 
-    # ──────────────────────────────────────────────────────────────────────────
     def measure(self) -> dict:
-        """
-        執行激活範數測量，回傳 prior dict。
-        """
         print("\n" + "=" * 80)
         print("🔬 Phase 0: Act-LoRA Activation Norm Measurement")
         print("=" * 80)
@@ -280,7 +296,6 @@ class ActivationNormMeasurer:
         is_regression = self.task_name == "stsb"
         num_labels    = 1 if is_regression else (3 if self.task_name == "mnli" else 2)
 
-        # 載入 frozen base model（純推論，不加 LoRA）
         cfg   = AutoConfig.from_pretrained(
             self.model_name, num_labels=num_labels,
             local_files_only=self.local_files_only,
@@ -294,10 +309,8 @@ class ActivationNormMeasurer:
             p.requires_grad_(False)
         model.to(self.device)
 
-        # 掛 hook
         hooks, records = self._register_hooks(model)
 
-        # 取 probe subset（從 train_dataset 前 n 筆）
         n = min(self.n_probe_samples, len(self.probe_dataset))
         probe_subset = self.probe_dataset.select(range(n))
         loader = DataLoader(
@@ -307,8 +320,6 @@ class ActivationNormMeasurer:
             shuffle     = False,
         )
 
-        # Forward pass
-        # 只保留模型 forward() 接受的標準欄位，過濾 dataset 額外欄位（如 idx）
         VALID_FORWARD_KEYS = {
             "input_ids", "attention_mask", "token_type_ids",
             "position_ids", "inputs_embeds", "labels",
@@ -326,43 +337,37 @@ class ActivationNormMeasurer:
                 except Exception as e:
                     print(f"[ActLoRA] Forward pass warning: {e}")
 
-        # 移除 hook
         for h in hooks:
             h.remove()
 
-        # 計算每層平均範數
         layer_norms = []
         for i in range(self.num_layers):
             norms_i = records.get(i, [0.0])
             layer_norms.append(float(np.mean(norms_i)))
 
-        # 清理
         del model
         torch.cuda.empty_cache()
         gc.collect()
 
-        # ── 根據範數分配 per-layer rank ───────────────────────────────────────
         norms_arr = np.array(layer_norms)
         if norms_arr.max() > 0:
-            norm_ratio = norms_arr / norms_arr.sum()   # 歸一化為比例
+            norm_ratio = norms_arr / norms_arr.sum()
         else:
             norm_ratio = np.ones(self.num_layers) / self.num_layers
 
-        # 按比例分配 rank（最少 2，最多 16）
+        # ── 改動一延伸：最小 rank 從 2 提升到 4 ──────────────────────────────
+        # 防止某層被壓到幾乎無效（rank=2 對複雜任務貢獻極微）
         raw_ranks = norm_ratio * self.r_budget_total
-        layer_ranks = np.clip(np.round(raw_ranks).astype(int), 2, 16).tolist()
+        layer_ranks = np.clip(np.round(raw_ranks).astype(int), 4, 16).tolist()
 
-        # 三區間統計（底/中/頂）→ 供 BO warm start 用
         boundary_low  = self.num_layers // 3
         boundary_high = (self.num_layers * 2) // 3
         prior_r_bottom = int(round(np.mean(layer_ranks[:boundary_low])))
         prior_r_middle = int(round(np.mean(layer_ranks[boundary_low:boundary_high])))
         prior_r_top    = int(round(np.mean(layer_ranks[boundary_high:])))
 
-        # 多樣性指標：std/mean，衡量各層重要性差異
         diversity = float(norms_arr.std() / norms_arr.mean()) if norms_arr.mean() > 0 else 0.0
 
-        # ── 印出測量結果 ──────────────────────────────────────────────────────
         print(f"\n  Layer-wise Activation Norms (L2, CLS token):")
         for i, (n_val, r_val) in enumerate(zip(layer_norms, layer_ranks)):
             zone = "bot" if i < boundary_low else ("mid" if i < boundary_high else "top")
@@ -375,11 +380,9 @@ class ActivationNormMeasurer:
         print(f"    r_top    (layers {boundary_high}~{self.num_layers-1})     : {prior_r_top}")
         print(f"    Diversity (std/mean)      : {diversity:.4f}")
         if diversity < 0.15:
-            print(f"    → Low diversity: layers are similarly important; "
-                  f"BO rank span will be narrowed.")
+            print(f"    → Low diversity: BO rank span will be narrowed.")
         else:
-            print(f"    → High diversity: layers differ significantly; "
-                  f"BO rank span will be wider.")
+            print(f"    → High diversity: BO rank span will be wider.")
         print("=" * 80)
 
         return {
@@ -393,15 +396,11 @@ class ActivationNormMeasurer:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Rank Pattern builder（list 版，修正 PEFT 0.7.1 TypeError）
+# Rank Pattern builder
 # ─────────────────────────────────────────────────────────────────────────────
 def build_rank_pattern_from_peft_model(
     peft_model, r_bottom: int, r_middle: int, r_top: int, num_layers: int
 ) -> dict:
-    """
-    PEFT 0.7.1 的 resize_state_dict_by_rank_pattern 執行 sum(rank_idx)，
-    rank_idx 必須是可迭代物件，因此這裡用 [int] 而非 int。
-    """
     rank_pattern  = {}
     boundary_low  = num_layers // 3
     boundary_high = (num_layers * 2) // 3
@@ -422,13 +421,7 @@ def build_rank_pattern_from_peft_model(
                         else:
                             r = r_top
 
-                        # ✅ 修復 KeyError：PEFT save_pretrained 的 state_dict key
-                        # 是 named_parameters() 的 key，不是 named_modules() 的 key。
-                        # named_modules() 可能含有 "base_model.model.base_model.model."
-                        # 雙層前綴，但 state_dict 只有單層 "base_model.model."。
-                        # 解法：統一剝除多餘前綴，保留從 "base_model.model." 開始的部分。
                         clean_name = name
-                        # 如果出現連續兩次 base_model.model，只保留後面那段
                         double_prefix = "base_model.model.base_model.model."
                         if double_prefix in clean_name:
                             clean_name = "base_model.model." + clean_name.split(double_prefix, 1)[1]
@@ -450,6 +443,41 @@ def build_rank_pattern_from_peft_model(
             f"top={r_top}×{counts.get(r_top,0)}"
         )
     return rank_pattern
+
+
+def normalize_rank_pattern_for_peft(rank_pattern: dict) -> dict:
+    """
+    Convert the internal recorded rank_pattern into the format PEFT LoraConfig expects.
+
+    In this project, build_rank_pattern_from_peft_model() stores values as [rank]
+    for JSON compatibility with earlier AdaLoRA experiments. PEFT LoRA rank_pattern
+    expects {module_name: int_rank}. This helper also filters invalid ranks.
+    """
+    cleaned = {}
+    if not rank_pattern:
+        return cleaned
+
+    for key, value in rank_pattern.items():
+        if isinstance(value, (list, tuple)):
+            if not value:
+                continue
+            rank = int(value[0])
+        else:
+            rank = int(value)
+        if rank > 0:
+            cleaned[str(key)] = rank
+    return cleaned
+
+
+def summarize_rank_pattern(rank_pattern: dict) -> str:
+    """Return a compact string showing how many LoRA modules use each rank."""
+    if not rank_pattern:
+        return "empty"
+    counts = {}
+    for value in rank_pattern.values():
+        rank = int(value[0] if isinstance(value, (list, tuple)) else value)
+        counts[rank] = counts.get(rank, 0) + 1
+    return ", ".join(f"r={r}: {c} modules" for r, c in sorted(counts.items()))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -480,7 +508,6 @@ class OptunaPruningCallback(TrainerCallback):
         return control
 
 class AdaLoraCallback(TrainerCallback):
-    """修復 A：使用 _safe_update_and_allocate 取代直接呼叫"""
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         if model is None:
             return control
@@ -503,10 +530,6 @@ class AdaLoraCallback(TrainerCallback):
         return control
 
 def _safe_update_and_allocate(target_model, global_step: int):
-    """
-    修復 A：peft < 0.6.0 在 mask 後未凍結零 rank 層梯度的 Bug 補丁。
-    呼叫原始 update_and_allocate 後，手動把 rank==0 的層強制凍結。
-    """
     if not hasattr(target_model, "update_and_allocate"):
         return
     try:
@@ -539,7 +562,6 @@ class AdaLoraTrainer(Trainer):
     def training_step(self, model, inputs):
         loss = super().training_step(model, inputs)
 
-        # 修復 A：安全的 rank update
         tgt = model
         if hasattr(tgt, "module"):     tgt = tgt.module
         if hasattr(tgt, "base_model"): tgt = tgt.base_model
@@ -547,7 +569,6 @@ class AdaLoraTrainer(Trainer):
             tgt = tgt.model.base_model
         _safe_update_and_allocate(tgt, self.state.global_step)
 
-        # 修復 B：loss 有限性檢查，防止梯度爆炸繼續傳播
         if not torch.isfinite(loss):
             print(f"\n[Safety] Non-finite loss at step {self.state.global_step}; skipping.")
             return loss.detach() * 0.0
@@ -555,9 +576,6 @@ class AdaLoraTrainer(Trainer):
         return loss
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        # PEFT 0.7.1 AdaLoRA 의 forward() 내부에서 이미 orth_reg_weight 를 처리함
-        # 수동으로 get_orth_regu_loss() 를 추가하면 정규화 손실이 두 번 더해져
-        # loss 가 비정상적으로 높아지고 gradient 가 불안정해짐 → 수동 추가 제거
         kw = {"num_items_in_batch": num_items_in_batch} if num_items_in_batch is not None else {}
         loss, outputs = super().compute_loss(model, inputs, return_outputs=True, **kw)
         return (loss, outputs) if return_outputs else loss
@@ -567,13 +585,6 @@ class AdaLoraTrainer(Trainer):
 # ★ Phase 1 + 2：Act-LoRA Informed BO Search
 # ═════════════════════════════════════════════════════════════════════════════
 class BONASSearch:
-    """
-    v3 新增：
-      - __init__ 接受 act_prior（Phase 0 測量結果）
-      - _compute_search_bounds()：根據先驗自動設定 rank 搜索上下界
-      - search() 開頭用 study.enqueue_trial() 注入先驗猜測（warm start）
-      - _suggest_params() 中 r_bottom/r_middle/r_top 的範圍依 prior 動態調整
-    """
 
     def __init__(
         self,
@@ -583,7 +594,7 @@ class BONASSearch:
         train_dataset,
         eval_dataset,
         device:          torch.device,
-        act_prior:       dict,          # ★ Phase 0 的測量結果
+        act_prior:       dict,
         use_adalora:     bool = True,
         n_trials:        int  = 20,
         n_startup:       int  = 5,
@@ -596,7 +607,7 @@ class BONASSearch:
         self.train_dataset    = train_dataset
         self.eval_dataset     = eval_dataset
         self.device           = device
-        self.act_prior        = act_prior   # ★
+        self.act_prior        = act_prior
         self.use_adalora      = use_adalora
         self.n_trials         = n_trials
         self.n_startup        = n_startup
@@ -612,7 +623,6 @@ class BONASSearch:
         self.best_params:       int   = 0
         self.best_rank_pattern: dict  = {}
 
-        # ── 根據先驗計算搜索邊界 ─────────────────────────────────────────────
         self.bounds = self._compute_search_bounds()
 
         print(f"[TargetModules] {self.target_modules}")
@@ -622,17 +632,7 @@ class BONASSearch:
               f"r_middle={self.bounds['r_mid_lo']}~{self.bounds['r_mid_hi']}, "
               f"r_top={self.bounds['r_top_lo']}~{self.bounds['r_top_hi']}")
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # ★ 根據 Act-LoRA 先驗自動收窄搜索空間
-    # ──────────────────────────────────────────────────────────────────────────
     def _compute_search_bounds(self) -> dict:
-        """
-        利用 act_prior 的 prior_r_bottom/middle/top 作為搜索中心，
-        根據 diversity 決定搜索半徑：
-          - diversity 高（各層差異大）→ 半徑 ±4，允許更大探索
-          - diversity 低（各層差異小）→ 半徑 ±2，集中搜索
-        這樣 BO 就不需要從整個空間盲目搜索，而是在有根據的區域附近探索。
-        """
         p          = self.act_prior
         diversity  = p.get("diversity", 0.3)
         radius     = 4 if diversity >= 0.15 else 2
@@ -648,7 +648,6 @@ class BONASSearch:
         r_mid_lo, r_mid_hi = clamp(r_mid - radius, r_mid + radius)
         r_top_lo, r_top_hi = clamp(r_top - radius, r_top + radius)
 
-        # 確保三區間有意義的順序（bottom ≤ middle ≤ top，至少差 1）
         r_mid_lo = max(r_mid_lo, r_bot_lo)
         r_top_lo = max(r_top_lo, r_mid_lo)
 
@@ -658,12 +657,8 @@ class BONASSearch:
             "r_top_lo": r_top_lo, "r_top_hi": r_top_hi,
         }
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # 搜索空間定義（動態邊界）
-    # ──────────────────────────────────────────────────────────────────────────
     def _suggest_params(self, trial: optuna.Trial) -> dict:
         b = self.bounds
-        p = self.act_prior
 
         r_bottom = trial.suggest_int("target_r_bottom", b["r_bot_lo"], b["r_bot_hi"])
         r_middle = trial.suggest_int("target_r_middle", b["r_mid_lo"], b["r_mid_hi"])
@@ -672,9 +667,10 @@ class BONASSearch:
         min_lora_r = max(r_bottom, r_middle, r_top) + 2
         lora_r     = trial.suggest_int("lora_r", min_lora_r, max(min_lora_r, 16))
         lora_alpha = trial.suggest_int("lora_alpha", 8, 32)
-        lr         = trial.suggest_float("learning_rate", 8e-6, 4e-5, log=True)
-        tinit_r    = trial.suggest_float("tinit_ratio",  0.20, 0.35)  # 至少跑20%再開始剪
-        tfinal_r   = trial.suggest_float("tfinal_ratio", 0.70, 0.90)  # 最後10%固定rank
+        lr         = trial.suggest_float("learning_rate", 2e-5, 5e-5, log=True)
+        tinit_r    = trial.suggest_float("tinit_ratio",  0.20, 0.35)
+        tfinal_r   = trial.suggest_float("tfinal_ratio", 0.70, 0.90)
+        lora_dropout = trial.suggest_float("lora_dropout", 0.05, 0.20)
 
         avg_r = int(round((r_bottom + r_middle + r_top) / 3))
         return {
@@ -682,15 +678,15 @@ class BONASSearch:
             "learning_rate": lr, "avg_target_r": avg_r,
             "r_bottom": r_bottom, "r_middle": r_middle, "r_top": r_top,
             "tinit_ratio": tinit_r, "tfinal_ratio": tfinal_r,
+            "lora_dropout":    lora_dropout,
+            "orth_reg_weight": 0.1,
             "debug_info": (
                 f"r={lora_r}, target(bot/mid/top)={r_bottom}/{r_middle}/{r_top}, "
-                f"alpha={lora_alpha}, lr={lr:.2e}"
+                f"alpha={lora_alpha}, lr={lr:.2e}, "
+                f"drop={lora_dropout:.2f}"
             ),
         }
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # 單次 Trial 評估
-    # ──────────────────────────────────────────────────────────────────────────
     def _objective(self, trial: optuna.Trial) -> float:
         config = self._suggest_params(trial)
         print(f"\n🔬 Trial {trial.number + 1}/{self.n_trials} | {config['debug_info']}")
@@ -704,34 +700,54 @@ class BONASSearch:
                 finetuning_task=self.task_name,
                 local_files_only=self.local_files_only,
             )
+            # v4.2 change:
+            # Search stage also uses the BO-suggested layer-wise rank_pattern.
+            # Previously, BO only trained a uniform-r LoRA and merely recorded
+            # r_bottom / r_middle / r_top. That made the search objective
+            # inconsistent with Phase 3. Here we first build a temporary PEFT
+            # model only to obtain PEFT module names, then recreate a clean model
+            # with rank_pattern injected for the actual trial training.
             model = AutoModelForSequenceClassification.from_pretrained(
                 self.model_name, config=model_cfg,
                 local_files_only=self.local_files_only,
             )
-
-            # ── 搜索階段強制使用普通 LoRA（不用 AdaLoRA）──────────────────────
-            # AdaLoRA 在短訓練步數（1200 steps）下會在 tinit 之後積極剪枝，
-            # 導致 ranknum=0，forward pass 計算 scaling/ranknum 產生除以零，
-            # 所有 attention 輸出變成零向量，classifier 永遠輸出固定值。
-            # 搜索階段的目的是找最佳超參數（lr, rank, alpha），
-            # 用 LoRA 固定 rank 就能正確評估這些參數的相對優劣。
-            # AdaLoRA 的動態剪枝只在 Phase 3 正式訓練（足夠步數）時才有意義。
-            search_peft_cfg = LoraConfig(
+            temp_peft_cfg = LoraConfig(
                 task_type=TaskType.SEQ_CLS,
                 r=config["lora_r"],
                 lora_alpha=config["lora_alpha"],
-                lora_dropout=0.1,
+                lora_dropout=config["lora_dropout"],
                 target_modules=self.target_modules,
             )
-            model = get_peft_model(model, search_peft_cfg)
+            model = get_peft_model(model, temp_peft_cfg)
 
-            # rank_pattern 記錄供 Phase 3 使用，搜索階段不需要
             rank_pattern = build_rank_pattern_from_peft_model(
                 model, config["r_bottom"], config["r_middle"],
                 config["r_top"], self.num_layers,
             )
-            print(f"   [Search] Using plain LoRA (r={config['lora_r']}) — "
-                  f"AdaLoRA reserved for Phase 3 full training")
+            search_rank_pattern = normalize_rank_pattern_for_peft(rank_pattern)
+            print(f"   [Search] Layer-wise rank_pattern prepared: "
+                  f"{summarize_rank_pattern(search_rank_pattern)}")
+
+            del model
+            torch.cuda.empty_cache(); gc.collect()
+
+            model = AutoModelForSequenceClassification.from_pretrained(
+                self.model_name, config=model_cfg,
+                local_files_only=self.local_files_only,
+            )
+            search_peft_cfg = LoraConfig(
+                task_type=TaskType.SEQ_CLS,
+                r=config["avg_target_r"],  # fallback rank for unmatched modules
+                lora_alpha=config["lora_alpha"],
+                lora_dropout=config["lora_dropout"],
+                target_modules=self.target_modules,
+                rank_pattern=search_rank_pattern if search_rank_pattern else None,
+            )
+            model = get_peft_model(model, search_peft_cfg)
+            print(f"   [Search] Using layer-wise LoRA "
+                  f"(fallback_r={config['avg_target_r']}, "
+                  f"bot/mid/top={config['r_bottom']}/{config['r_middle']}/{config['r_top']}, "
+                  f"drop={config['lora_dropout']:.2f})")
 
             for name, param in model.named_parameters():
                 if "classifier" in name or "score" in name:
@@ -750,7 +766,7 @@ class BONASSearch:
             }.get(self.task_name, "eval_accuracy")
 
             training_args = TrainingArguments(
-                output_dir="./bo_temp",
+                output_dir=f"./bo_temp/{self.task_name}/trial_{trial.number + 1}",
                 num_train_epochs=1,
                 max_steps=self.eval_steps,
                 per_device_train_batch_size=16,
@@ -771,9 +787,6 @@ class BONASSearch:
                 dataloader_num_workers=0,
             )
 
-            # ── 車禍一修復：差異化學習率 ──────────────────────────────────────
-            # Classifier 是隨機初始化的，需要比 LoRA adapter 大 15 倍的 lr
-            # 才能在有限的 eval_steps 內學會分類
             classifier_params = []
             adapter_params    = []
             for name, param in model.named_parameters():
@@ -790,10 +803,8 @@ class BONASSearch:
             ]
             custom_optimizer = torch.optim.AdamW(optimizer_grouped, weight_decay=0.01)
 
-            # 讓 Trainer 自動根據 training_args 建立 cosine scheduler
             total_steps   = self.eval_steps
             warmup_steps  = int(total_steps * 0.06)
-            from transformers import get_cosine_schedule_with_warmup
             custom_scheduler = get_cosine_schedule_with_warmup(
                 custom_optimizer,
                 num_warmup_steps=warmup_steps,
@@ -809,7 +820,6 @@ class BONASSearch:
 
             callbacks = [OptunaPruningCallback(trial, metric_key=metric_key)]
 
-            # 搜索階段用普通 Trainer（已改用 LoRA，不需要 AdaLoRA 特殊處理）
             trainer = Trainer(
                 model=model, args=training_args,
                 train_dataset=self.train_dataset, eval_dataset=self.eval_dataset,
@@ -829,11 +839,19 @@ class BONASSearch:
             except Exception:
                 accuracy = 0.0
 
-            penalty = (trainable_params / 100_000) * 0.01
-            fitness = accuracy - penalty
+            # ── 改動三：相對 Penalty 函數 ──────────────────────────────────────
+            # 原本：penalty = (trainable_params / 100_000) * 0.01
+            # 問題：對 294K params 約為 0.03，佔 accuracy 的 3%，
+            #       導致 BO 過度偏向小 rank（QNLI 被壓縮 36%）。
+            # 新版：只懲罰超出 baseline 的超額部分，係數降為 0.05。
+            baseline_params = TASK_BASELINE_PARAMS.get(self.task_name, 294912)
+            excess_ratio    = max(0.0, (trainable_params - baseline_params) / baseline_params)
+            penalty         = excess_ratio * 0.05
+            fitness         = accuracy - penalty
 
-            print(f"   ✅ Acc={accuracy:.4f}, Params={trainable_params:,}, "
-                  f"Penalty={penalty:.4f}, Fitness={fitness:.4f}")
+            print(f"   📊 Acc={accuracy:.4f}, Params={trainable_params:,}, "
+                  f"Excess={excess_ratio*100:.1f}%, Penalty={penalty:.4f}, "
+                  f"Fitness={fitness:.4f}")
 
             self.history.append({
                 "trial": trial.number + 1, "fitness": fitness,
@@ -864,12 +882,9 @@ class BONASSearch:
             import traceback; traceback.print_exc()
             return -1.0
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # ★ 主搜索迴圈（含 warm start）
-    # ──────────────────────────────────────────────────────────────────────────
     def search(self):
         print("\n" + "=" * 80)
-        print("🤖 Phase 1+2: Act-LoRA Informed BO Search  [v3]")
+        print("🤖 Phase 1+2: Act-LoRA Informed BO Search  [v4]")
         print("=" * 80)
 
         sampler = TPESampler(
@@ -885,16 +900,15 @@ class BONASSearch:
             direction="maximize", sampler=sampler, pruner=pruner
         )
 
-        # ★ warm start：把 Act-LoRA 先驗猜測注入為第一個 trial
         p        = self.act_prior
-        prior_lr = 2e-5   # 在新搜索範圍 8e-6~4e-5 的中心附近
+        prior_lr = 2e-5
 
         prior_r_bot = p["prior_r_bottom"]
         prior_r_mid = p["prior_r_middle"]
         prior_r_top = p["prior_r_top"]
         min_r       = max(prior_r_bot, prior_r_mid, prior_r_top) + 2
         prior_init_r = min(max(min_r, 10), 16)
-        prior_alpha  = max(prior_init_r, 16)   # alpha ≥ init_r 是慣例
+        prior_alpha  = max(prior_init_r, 16)
 
         warm_start_params = {
             "target_r_bottom": max(self.bounds["r_bot_lo"],
@@ -903,11 +917,12 @@ class BONASSearch:
                                    min(prior_r_mid, self.bounds["r_mid_hi"])),
             "target_r_top":    max(self.bounds["r_top_lo"],
                                    min(prior_r_top, self.bounds["r_top_hi"])),
-            "lora_r":          prior_init_r,
-            "lora_alpha":      prior_alpha,
-            "learning_rate":   prior_lr,
-            "tinit_ratio":     0.25,
-            "tfinal_ratio":    0.80,
+            "lora_r":        prior_init_r,
+            "lora_alpha":    prior_alpha,
+            "learning_rate": prior_lr,
+            "tinit_ratio":   0.25,
+            "tfinal_ratio":  0.80,
+            "lora_dropout":  0.10,
         }
         study.enqueue_trial(warm_start_params)
         print(f"  [Warm Start] Act-LoRA prior enqueued as Trial #1:")
@@ -928,7 +943,7 @@ class BONASSearch:
         failed    = [t for t in study.trials if t.state == optuna.trial.TrialState.FAIL]
 
         print("\n" + "=" * 80)
-        print("📊 BO Search Summary  [v3]")
+        print("📊 BO Search Summary  [v4]")
         print("=" * 80)
         print(f"  Completed: {len(completed)} | Pruned: {len(pruned)} | Failed: {len(failed)}")
         if completed:
@@ -946,8 +961,10 @@ class BONASSearch:
                 "learning_rate": p2.get("learning_rate", 3e-5),
                 "avg_target_r": int(round((rb + rm + rt) / 3)),
                 "r_bottom": rb, "r_middle": rm, "r_top": rt,
-                "tinit_ratio": p2.get("tinit_ratio", 0.2),
-                "tfinal_ratio": p2.get("tfinal_ratio", 0.75),
+                "tinit_ratio":    p2.get("tinit_ratio", 0.2),
+                "tfinal_ratio":   p2.get("tfinal_ratio", 0.75),
+                "lora_dropout":   p2.get("lora_dropout", 0.1),
+                "orth_reg_weight": p2.get("orth_reg_weight", 0.1),
                 "debug_info": str(p2),
             }
 
@@ -959,7 +976,7 @@ class BONASSearch:
 # ═════════════════════════════════════════════════════════════════════════════
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description="AdaLoRA + Act-LoRA Prior + BO NAS  v3")
+    parser = argparse.ArgumentParser(description="AdaLoRA + Act-LoRA Prior + BO NAS  v4.2")
     parser.add_argument("--model_name",        type=str,  default="bert-base-uncased")
     parser.add_argument("--task_name",         type=str,  default="sst2")
     parser.add_argument("--use_adalora",       action="store_true", default=False)
@@ -967,14 +984,14 @@ def main():
     parser.add_argument("--n_trials",          type=int,  default=20)
     parser.add_argument("--n_startup",         type=int,  default=5)
     parser.add_argument("--eval_steps",        type=int,  default=800,
-        help="搜索階段每個 trial 最大步數（建議 800~1200）")
-    parser.add_argument("--n_probe_samples",   type=int,  default=256,
-        help="Act-LoRA 體檢用的樣本數（256 已足夠，過多浪費時間）")
+        help="搜索階段每個 trial 最大步數（會被 TASK_EVAL_STEPS 自動覆蓋）")
+    parser.add_argument("--n_probe_samples",   type=int,  default=256)
     parser.add_argument("--r_budget_total",    type=int,  default=64,
-        help="Act-LoRA 分配 rank 的總預算（控制整體參數量上限）")
+        help="Act-LoRA rank 預算（會被 TASK_RANK_BUDGET 自動覆蓋）")
     parser.add_argument("--use_gpu",           action="store_true", default=False)
-    parser.add_argument("--output_dir",        type=str,  default="./bo_nas_results_v3")
-    parser.add_argument("--full_train_epochs", type=int,  default=3)
+    parser.add_argument("--output_dir",        type=str,  default="./bo_nas_results_v4")
+    parser.add_argument("--full_train_epochs", type=int,  default=5,
+        help="正式訓練 epoch 數（會被 TASK_EPOCHS 自動覆蓋）")
     parser.add_argument("--seed",              type=int,  default=42)
     parser.add_argument("--local_files_only",  action="store_true", default=False)
     args = parser.parse_args()
@@ -990,6 +1007,32 @@ def main():
 
     print(f"[Device]  {device}")
     print(f"[Modules] {target_modules}")
+
+    # ── 改動一：Task-Aware Rank Budget ──────────────────────────────────────
+    if args.task_name in TASK_RANK_BUDGET:
+        original_budget = args.r_budget_total
+        args.r_budget_total = TASK_RANK_BUDGET[args.task_name]
+        print(f"\n[Task-Aware Budget] {args.task_name}: "
+              f"r_budget_total {original_budget} → {args.r_budget_total}")
+
+    # ── 改動二A：Task-Aware Full Train Epochs ───────────────────────────────
+    if args.task_name in TASK_EPOCHS:
+        original_epochs = args.full_train_epochs
+        args.full_train_epochs = TASK_EPOCHS[args.task_name]
+        print(f"[Task-Aware Epochs] {args.task_name}: "
+              f"full_train_epochs {original_epochs} → {args.full_train_epochs}")
+
+    # ── 改動二B：Task-Aware BO EvalSteps ────────────────────────────────────
+    if args.task_name in TASK_EVAL_STEPS:
+        original_eval_steps = args.eval_steps
+        args.eval_steps = TASK_EVAL_STEPS[args.task_name]
+        print(f"[Task-Aware EvalSteps] {args.task_name}: "
+              f"eval_steps {original_eval_steps} → {args.eval_steps}")
+
+    # ── 改動二C：Task-Aware Label Smoothing ─────────────────────────────────
+    use_label_smoothing = args.task_name not in NO_LABEL_SMOOTHING_TASKS
+    print(f"[Label Smoothing] {args.task_name}: "
+          f"{'0.1 (enabled)' if use_label_smoothing else '0.0 (disabled — small/imbalanced task)'}")
 
     # ── 載入資料集與 tokenizer ────────────────────────────────────────────────
     print("\n📂 Loading dataset...")
@@ -1020,12 +1063,11 @@ def main():
         device           = device,
         num_layers       = num_layers,
         n_probe_samples  = args.n_probe_samples,
-        r_budget_total   = args.r_budget_total,
+        r_budget_total   = args.r_budget_total,   # ← 已被改動一覆蓋
         local_files_only = args.local_files_only,
     )
     act_prior = measurer.measure()
 
-    # 儲存先驗測量結果
     with open(os.path.join(args.output_dir, "act_prior.json"), "w") as f:
         json.dump(act_prior, f, indent=2)
     print(f"\n💾 Act-LoRA prior saved to {args.output_dir}/act_prior.json")
@@ -1044,12 +1086,11 @@ def main():
         use_adalora      = args.use_adalora,
         n_trials         = args.n_trials,
         n_startup        = args.n_startup,
-        eval_steps       = args.eval_steps,
+        eval_steps       = args.eval_steps,       # ← 已被改動二B覆蓋
         local_files_only = args.local_files_only,
     )
     best_config, best_score, best_search_params, best_rank_pattern = searcher.search()
 
-    # 儲存搜索結果
     with open(os.path.join(args.output_dir, "search_results.json"), "w") as f:
         json.dump({
             "best_config":       best_config,
@@ -1069,7 +1110,7 @@ def main():
     # Phase 3：正式訓練
     # ════════════════════════════════════════════════════════════════════════
     print("\n" + "=" * 80)
-    print("🚀 Phase 3: Full Training with Best Configuration  [v3]")
+    print("🚀 Phase 3: Full Training with Best Configuration  [v4]")
     print("=" * 80)
 
     is_regression = args.task_name == "stsb"
@@ -1083,7 +1124,7 @@ def main():
 
     train_batch_size = 16
     steps_per_epoch  = len(raw_datasets["train"]) // (train_batch_size * 2)
-    total_step       = steps_per_epoch * args.full_train_epochs
+    total_step       = steps_per_epoch * args.full_train_epochs   # ← 已被改動二A覆蓋
     print(f"Full training steps : {total_step} ({args.full_train_epochs} epochs)")
     print(f"Best rank pattern   : {len(best_rank_pattern)} entries")
 
@@ -1094,34 +1135,70 @@ def main():
           f"r_top={best_config['r_top']}, "
           f"alpha={best_config['lora_alpha']}")
 
-    # ── Phase 3 使用分層 LoRA（不用 AdaLoRA）────────────────────────────────
-    # 理由：搜索階段已用 LoRA 找到最佳 lr/rank/alpha，
-    # 正式訓練用 Act-LoRA 先驗的分層 rank 建立多個 LoraConfig 並合併，
-    # 避免 AdaLoRA ranknum=0 的問題，也避免 save_pretrained 的 KeyError。
-    #
-    # 分層策略：Act-LoRA 先驗告訴我們各層重要性不同，
-    # 但 PEFT 0.7.1 的 LoraConfig 不支援 per-layer rank，
-    # 所以用 best_config 的平均 rank 作為全局 r，
-    # 並在正式訓練後的報告中說明層級分析結果。
-    avg_r = best_config.get("avg_target_r", best_config["lora_r"])
-    peft_config = LoraConfig(
-        task_type=TaskType.SEQ_CLS,
-        r=avg_r,
-        lora_alpha=best_config["lora_alpha"],
-        lora_dropout=0.1,
-        target_modules=target_modules,
-    )
-    callbacks    = []
-    TrainerClass = Trainer
-    final_rank_pattern = {}
+    avg_r        = best_config.get("avg_target_r", best_config["lora_r"])
+    best_dropout = best_config.get("lora_dropout", 0.1)
 
-    print(f"[Phase 3] Using LoRA (r={avg_r}, alpha={best_config['lora_alpha']}) "
-          f"— Act-LoRA prior informed rank selection")
-    print(f"[Phase 3] Layer importance: bot={best_config['r_bottom']}, "
-          f"mid={best_config['r_middle']}, top={best_config['r_top']} "
-          f"→ avg={avg_r}")
+    if args.use_adalora:
+        tinit_full  = max(200, min(int(total_step * best_config["tinit_ratio"]), total_step // 3))
+        tfinal_full = max(tinit_full + 100,
+                          min(int(total_step * best_config["tfinal_ratio"]), total_step - 100))
 
-    # 重新載入乾淨的 base model
+        peft_config = AdaLoraConfig(
+            task_type       = TaskType.SEQ_CLS,
+            lora_alpha      = best_config["lora_alpha"],
+            lora_dropout    = best_dropout,
+            target_modules  = target_modules,
+            init_r          = best_config["lora_r"],
+            target_r        = avg_r,
+            total_step      = total_step,
+            tinit           = tinit_full,
+            tfinal          = tfinal_full,
+            deltaT          = 10,
+            orth_reg_weight = SAFE_ORTH_REG_WEIGHT,
+        )
+        callbacks    = [AdaLoraCallback()]
+        TrainerClass = AdaLoraTrainer
+
+        print(f"[Phase 3] AdaLoRA: init_r={best_config['lora_r']}, target_r={avg_r}, "
+              f"dropout={best_dropout:.2f}, orth_reg={SAFE_ORTH_REG_WEIGHT}")
+        print(f"[Phase 3] tinit={tinit_full}, tfinal={tfinal_full}")
+    else:
+        # ★ v4.1 change: really inject the BO-discovered layer-wise rank pattern
+        # into the final LoRA training. Previously Phase 3 only used avg_r, so the
+        # final model was not a true layer-wise LoRA allocation.
+        phase3_rank_pattern = normalize_rank_pattern_for_peft(best_rank_pattern)
+
+        if phase3_rank_pattern:
+            peft_config = LoraConfig(
+                task_type      = TaskType.SEQ_CLS,
+                r              = avg_r,  # fallback rank for any unmatched module
+                lora_alpha     = best_config["lora_alpha"],
+                lora_dropout   = best_dropout,
+                target_modules = target_modules,
+                rank_pattern   = phase3_rank_pattern,
+            )
+            print(f"[Phase 3] LoRA Layer-wise rank_pattern injected")
+            print(f"[Phase 3] Rank Pattern Summary: {summarize_rank_pattern(phase3_rank_pattern)}")
+        else:
+            peft_config = LoraConfig(
+                task_type      = TaskType.SEQ_CLS,
+                r              = avg_r,
+                lora_alpha     = best_config["lora_alpha"],
+                lora_dropout   = best_dropout,
+                target_modules = target_modules,
+            )
+            print(f"[Phase 3] ⚠️ Empty rank_pattern; fallback to uniform LoRA r={avg_r}")
+
+        callbacks    = []
+        TrainerClass = Trainer
+        print(f"[Phase 3] LoRA: fallback_r={avg_r}, alpha={best_config['lora_alpha']}, "
+              f"dropout={best_dropout:.2f}")
+
+    print(f"[Phase 3] Act-LoRA + BO informed rank: "
+          f"bot={best_config['r_bottom']}, mid={best_config['r_middle']}, "
+          f"top={best_config['r_top']} → fallback_avg={avg_r}")
+    print(f"[Phase 3] ✅ rank_pattern is injected for LoRA final training when available")
+
     model = AutoModelForSequenceClassification.from_pretrained(
         args.model_name, config=cfg, local_files_only=args.local_files_only
     )
@@ -1137,28 +1214,44 @@ def main():
     full_trainable, full_total = print_param_summary(model, "Full Training (before)")
     model.to(device)
 
+    task_metric_map = {
+        "sst2": ("accuracy",             "eval_accuracy"),
+        "mnli": ("accuracy",             "eval_accuracy"),
+        "mrpc": ("f1",                   "eval_f1"),
+        "qqp":  ("f1",                   "eval_f1"),
+        "qnli": ("accuracy",             "eval_accuracy"),
+        "rte":  ("accuracy",             "eval_accuracy"),
+        "cola": ("matthews_correlation", "eval_matthews_correlation"),
+        "stsb": ("pearson",              "eval_pearson"),
+    }
+    best_metric_name, best_metric_key = task_metric_map.get(
+        args.task_name, ("accuracy", "eval_accuracy")
+    )
+
     training_args = TrainingArguments(
         output_dir=args.output_dir,
         num_train_epochs=args.full_train_epochs,
-        per_device_train_batch_size=train_batch_size,
+        per_device_train_batch_size=16,
         gradient_accumulation_steps=2,
         per_device_eval_batch_size=64,
         learning_rate=best_config["learning_rate"],
-        logging_steps=500,
-        save_strategy="epoch",
+        logging_steps=200,
+        save_strategy="no",
         evaluation_strategy="epoch",
         report_to="none",
         no_cuda=(device.type == "cpu"),
         lr_scheduler_type="cosine",
-        warmup_ratio=0.06,
-        load_best_model_at_end=True,
-        metric_for_best_model=("accuracy" if args.task_name not in ["stsb", "cola"] else None),
+        warmup_ratio=0.1,
+        load_best_model_at_end=False,
         weight_decay=0.01,
         max_grad_norm=1.0,
         dataloader_num_workers=0,
+        # ── 改動二C：Task-Aware Label Smoothing ─────────────────────────────
+        # CoLA/RTE/MRPC 關閉：標籤分佈不均或資料量太少，smoothing 會干擾邊界學習
+        # 其他 task 維持 0.1 幫助泛化
+        label_smoothing_factor=0.1 if use_label_smoothing else 0.0,
     )
 
-    # ── 車禍一修復：正式訓練也用差異化 LR ────────────────────────────────────
     full_cls_params = []
     full_ada_params = []
     for name, param in model.named_parameters():
@@ -1176,7 +1269,6 @@ def main():
     full_optimizer = torch.optim.AdamW(full_optimizer_grouped, weight_decay=0.01)
     full_total_steps  = total_step
     full_warmup_steps = int(full_total_steps * 0.06)
-    from transformers import get_cosine_schedule_with_warmup
     full_scheduler = get_cosine_schedule_with_warmup(
         full_optimizer,
         num_warmup_steps=full_warmup_steps,
@@ -1198,44 +1290,104 @@ def main():
         compute_metrics=compute_metrics_full, callbacks=callbacks,
         optimizers=(full_optimizer, full_scheduler),
     )
+
+    print("▶️  Starting full training...")
     trainer.train()
     eval_results = trainer.evaluate()
 
-    post_trainable, post_total = print_param_summary(model, "Full Training (after AdaLoRA pruning)")
+    post_trainable, post_total = print_param_summary(
+        model, "Full Training (after)"
+    )
     print(f"\n🎯 Final Evaluation: {eval_results}")
 
     model.save_pretrained(args.output_dir)
     tokenizer.save_pretrained(args.output_dir)
 
-    # ── 最終報告 ──────────────────────────────────────────────────────────────
-    baseline_params = 294912
-    baseline_acc    = 0.927
+    TASK_BASELINES = {
+        "sst2": (0.960, 294912),
+        "mnli": (0.899, 294912),
+        "mrpc": (0.902, 294912),
+        "qqp":  (0.921, 294912),
+        "qnli": (0.937, 294912),
+        "rte":  (0.875, 294912),
+        "cola": (0.685, 294912),
+        "stsb": (0.922, 294912),
+    }
+    baseline_acc, baseline_params = TASK_BASELINES.get(
+        args.task_name, (0.927, 294912)
+    )
     final_acc = eval_results.get(
-        "eval_accuracy",
-        eval_results.get("eval_pearson",
-        eval_results.get("eval_matthews_correlation", 0))
+        best_metric_key,
+        eval_results.get("eval_accuracy", 0)
     )
 
     print("\n" + "=" * 80)
-    print("📊 Final Benchmark Report  [v3 — Act-LoRA Informed BO]")
+    print("📊 Final Benchmark Report  [v4 — Task-Aware Act-LoRA Informed BO]")
     print("=" * 80)
     print(f"Best Config         : {best_config['debug_info']}")
     print(f"BO Trials           : {args.n_trials} (startup={args.n_startup})")
     print(f"Act-LoRA Prior      : bot={act_prior['prior_r_bottom']}, "
           f"mid={act_prior['prior_r_middle']}, top={act_prior['prior_r_top']}, "
           f"diversity={act_prior['diversity']:.3f}")
+    print(f"Best lora_dropout   : {best_config.get('lora_dropout', 0.1):.2f}")
+    print(f"Phase 3 Mode        : {'AdaLoRA' if args.use_adalora else 'LoRA'}")
     print()
+
+    # v4 改動摘要
+    print(f"📋 v4 Task-Aware Settings Applied:")
+    print(f"   r_budget_total    : {args.r_budget_total} "
+          f"(TASK_RANK_BUDGET[{args.task_name}])")
+    print(f"   full_train_epochs : {args.full_train_epochs} "
+          f"(TASK_EPOCHS[{args.task_name}])")
+    print(f"   eval_steps (BO)   : {args.eval_steps} "
+          f"(TASK_EVAL_STEPS[{args.task_name}])")
+    print(f"   label_smoothing   : {0.1 if use_label_smoothing else 0.0} "
+          f"({'enabled' if use_label_smoothing else 'disabled for imbalanced/small task'})")
+    print()
+
     print(f"✅ Final Accuracy   : {final_acc:.4f}")
     print(f"ℹ️ Baseline Accuracy: {baseline_acc:.4f}  "
           f"(diff: {(final_acc - baseline_acc)*100:+.2f}%)")
+
+    # Save final evaluation so the result is recoverable even if SSH / VS Code terminal closes.
+    final_results = {
+        "task_name": args.task_name,
+        "model_name": args.model_name,
+        "phase3_mode": "AdaLoRA" if args.use_adalora else "LoRA",
+        "final_eval_results": eval_results,
+        "final_metric_key": best_metric_key,
+        "final_accuracy": float(final_acc),
+        "best_config": best_config,
+        "act_prior": act_prior,
+        "phase3_rank_pattern_injected": bool((not args.use_adalora) and best_rank_pattern),
+        "phase3_rank_pattern_summary": summarize_rank_pattern(best_rank_pattern),
+        "phase3_rank_pattern": {
+            str(k): int(v[0] if isinstance(v, (list, tuple)) else v)
+            for k, v in best_rank_pattern.items()
+        },
+        "trainable_before": int(full_trainable),
+        "trainable_after": int(post_trainable),
+        "total_params": int(post_total),
+        "bo_search_best_params": int(best_search_params),
+        "baseline_accuracy": float(baseline_acc),
+        "baseline_params": int(baseline_params),
+        "accuracy_diff": float(final_acc - baseline_acc),
+        "param_diff": int(post_trainable - baseline_params),
+        "args": vars(args),
+    }
+    final_path = os.path.join(args.output_dir, "final_results.json")
+    with open(final_path, "w") as f:
+        json.dump(final_results, f, indent=2, default=str)
+    print(f"💾 Final results saved to {final_path}")
+
     print()
     print(f"📐 Parameter Summary:")
     print(f"   Trainable (before): {full_trainable:>12,}  "
           f"({100.0*full_trainable/full_total:.4f}%)")
-    print(f"   Trainable (after) : {post_trainable:>12,}  (AdaLoRA 動態剪枝後)")
+    print(f"   Trainable (after) : {post_trainable:>12,}")
     print(f"   Total             : {post_total:>12,}")
-    print(f"   BO Search best    : {best_search_params:>12,}  (搜索階段最佳 trial)")
-    print(f"   Baseline          : {baseline_params:>12,}  (Standard AdaLoRA)")
+    print(f"   BO Search best    : {best_search_params:>12,}")
+    print(f"   Baseline          : {baseline_params:>12,}")
     print()
     param_diff = post_trainable - baseline_params
     if param_diff < 0:
