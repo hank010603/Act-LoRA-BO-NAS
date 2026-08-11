@@ -1,48 +1,10 @@
-# Python
+results/
+bo_nas_results_*/
+control_sst2_*/
+debug_*/
+*.safetensors
+adapter_model.bin
+logs/
+*.log
 __pycache__/
 *.pyc
-*.egg-info/
-
-# Experiment outputs / checkpoints
-pso_adalora_bert_mnli_result/
-checkpoint-*/
-*.safetensors
-training_args.bin
-trainer_state.json
-
-# Logs & tracking
-*.log
-runs/
-wandb/
-
-# Checkpoints
-*.ckpt
-*.pt
-*.pth
-
-# HF / datasets cache (optional)
-.cache/
-cache/
-datasets/
-# ==================================================
-# Act-LoRA BO-NAS v4.2
-# Keep experiment metadata
-# ==================================================
-
-# Model weights
-*.safetensors
-
-# Tokenizer files
-tokenizer.json
-spm.model
-
-# Temporary outputs
-bo_temp/
-
-# Optional
-*.onnx
-*.tflite
-# old experiments
-bo_nas_results_v3(0)/
-bo_nas_results_v4/
-bo_nas_results_v4_deberta_sst2/

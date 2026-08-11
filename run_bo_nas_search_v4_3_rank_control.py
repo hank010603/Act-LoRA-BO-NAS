@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-AdaLoRA + Bayesian Optimization NAS  ── v4.2  (Layer-wise Search + Phase 3 Injection)
+AdaLoRA + Bayesian Optimization NAS  ── v4.3.2  (Multi-Signal + Verified Layer-wise Rank Injection)
 ═══════════════════════════════════════════════════════════════════════
 v4 vs v3 的三個核心改動：
 
@@ -40,7 +40,7 @@ if 'loralib' in sys.modules:
     del sys.modules['loralib']
 
 print("=" * 80)
-print("🔧 Import Configuration  [v4.2 — Layer-wise Search + Phase 3 Injection]")
+print("🔧 Import Configuration  [v4.3.1 — Multi-Signal + Verified Rank Injection]")
 print("=" * 80)
 
 import logging, json, gc
@@ -395,63 +395,436 @@ class ActivationNormMeasurer:
         }
 
 
+
+# ═════════════════════════════════════════════════════════════════════════════
+# ★ Phase 0+：Multi-Signal Rank Predictor
+# ═════════════════════════════════════════════════════════════════════════════
+class MultiSignalRankMeasurer:
+    """
+    Multi-signal layer importance estimator.
+
+    Compared with activation-only Act-LoRA, this module measures three signals:
+
+    1. Activation Norm:
+       How large the layer representation is.
+
+    2. Gradient Norm:
+       How sensitive the task loss is to this layer's representation.
+       This is more task-specific than activation norm.
+
+    3. Attention Entropy:
+       How concentrated or dispersed the attention distribution is.
+       Lower entropy means more confident / concentrated attention.
+
+    The final importance score is:
+
+        score_l =
+            w_act  * norm(activation_l)
+          + w_grad * norm(gradient_l)
+          + w_attn * norm(1 - entropy_l)
+
+    The score is then converted into a layer-wise rank prior.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        task_name: str,
+        tokenizer,
+        probe_dataset,
+        device: torch.device,
+        num_layers: int,
+        n_probe_samples: int = 256,
+        r_budget_total: int = 64,
+        local_files_only: bool = False,
+        w_act: float = 0.4,
+        w_grad: float = 0.4,
+        w_attn: float = 0.2,
+        min_rank: int = 4,
+        max_rank: int = 16,
+    ):
+        self.model_name = model_name
+        self.task_name = task_name
+        self.tokenizer = tokenizer
+        self.probe_dataset = probe_dataset
+        self.device = device
+        self.num_layers = num_layers
+        self.n_probe_samples = n_probe_samples
+        self.r_budget_total = r_budget_total
+        self.local_files_only = local_files_only
+        self.w_act = w_act
+        self.w_grad = w_grad
+        self.w_attn = w_attn
+        self.min_rank = min_rank
+        self.max_rank = max_rank
+
+    @staticmethod
+    def _minmax_normalize(values, eps: float = 1e-12):
+        arr = np.array(values, dtype=np.float64)
+        if arr.size == 0:
+            return arr
+        lo, hi = float(arr.min()), float(arr.max())
+        if hi - lo < eps:
+            return np.ones_like(arr) * 0.5
+        return (arr - lo) / (hi - lo + eps)
+
+    @staticmethod
+    def _safe_mean(xs, default: float = 0.0):
+        if not xs:
+            return default
+        return float(np.mean(xs))
+
+    def _locate_encoder_layers(self, model):
+        for attr_path in [
+            "deberta.encoder.layer",
+            "bert.encoder.layer",
+            "roberta.encoder.layer",
+            "encoder.layer",
+        ]:
+            parts = attr_path.split(".")
+            obj = model
+            try:
+                for p in parts:
+                    obj = getattr(obj, p)
+                if isinstance(obj, nn.ModuleList):
+                    return obj
+            except AttributeError:
+                continue
+        return None
+
+    def _register_activation_and_gradient_hooks(self, model):
+        hooks = []
+        activation_records = defaultdict(list)
+        gradient_records = defaultdict(list)
+
+        encoder_layers = self._locate_encoder_layers(model)
+        if encoder_layers is None:
+            print("[MultiSignal] ⚠️ Cannot locate encoder layers; activation/gradient hooks disabled.")
+            return hooks, activation_records, gradient_records
+
+        def make_hook(layer_idx):
+            def hook_fn(module, input, output):
+                hidden = output[0] if isinstance(output, tuple) else output
+                if not isinstance(hidden, torch.Tensor):
+                    return
+
+                cls_hidden = hidden[:, 0, :]
+                cls_norm = cls_hidden.detach().norm(dim=-1)
+                activation_records[layer_idx].extend(cls_norm.cpu().tolist())
+
+                # Record gradient norm w.r.t. layer output.
+                # This measures task-loss sensitivity of each layer.
+                if hidden.requires_grad:
+                    def grad_hook(grad):
+                        try:
+                            cls_grad = grad[:, 0, :]
+                            grad_norm = cls_grad.detach().norm(dim=-1)
+                            gradient_records[layer_idx].extend(grad_norm.cpu().tolist())
+                        except Exception:
+                            pass
+                    hidden.register_hook(grad_hook)
+            return hook_fn
+
+        for idx, layer in enumerate(encoder_layers):
+            hooks.append(layer.register_forward_hook(make_hook(idx)))
+
+        return hooks, activation_records, gradient_records
+
+    def _attention_entropy_from_outputs(self, outputs):
+        entropy_records = defaultdict(list)
+
+        attentions = getattr(outputs, "attentions", None)
+        if attentions is None:
+            return entropy_records
+
+        # attentions: tuple(num_layers) of [batch, heads, seq, seq]
+        for layer_idx, attn in enumerate(attentions):
+            if attn is None or not isinstance(attn, torch.Tensor):
+                continue
+            try:
+                # Clamp for numerical stability.
+                probs = attn.detach().float().clamp_min(1e-12)
+                ent = -(probs * probs.log()).sum(dim=-1)  # [B, H, Q]
+                ent = ent.mean(dim=(1, 2))                # [B]
+                entropy_records[layer_idx].extend(ent.cpu().tolist())
+            except Exception:
+                continue
+
+        return entropy_records
+
+    def measure(self) -> dict:
+        print("\n" + "=" * 80)
+        print("🔬 Phase 0: Multi-Signal Layer Importance Measurement")
+        print("=" * 80)
+        print(f"  Probe samples : {self.n_probe_samples}")
+        print(f"  Num layers    : {self.num_layers}")
+        print(f"  Rank budget   : {self.r_budget_total}")
+        print(f"  Weights       : act={self.w_act}, grad={self.w_grad}, attn={self.w_attn}")
+
+        is_regression = self.task_name == "stsb"
+        num_labels = 1 if is_regression else (3 if self.task_name == "mnli" else 2)
+
+        cfg = AutoConfig.from_pretrained(
+            self.model_name,
+            num_labels=num_labels,
+            local_files_only=self.local_files_only,
+        )
+        cfg.output_attentions = True
+
+        model = AutoModelForSequenceClassification.from_pretrained(
+            self.model_name,
+            config=cfg,
+            local_files_only=self.local_files_only,
+        )
+
+        # For gradient signal, keep gradients enabled.
+        model.train()
+        model.to(self.device)
+
+        hooks, activation_records, gradient_records = self._register_activation_and_gradient_hooks(model)
+
+        n = min(self.n_probe_samples, len(self.probe_dataset))
+        probe_subset = self.probe_dataset.select(range(n))
+        loader = DataLoader(
+            probe_subset,
+            batch_size=16,
+            collate_fn=default_data_collator,
+            shuffle=False,
+        )
+
+        attention_records_all = defaultdict(list)
+
+        VALID_FORWARD_KEYS = {
+            "input_ids", "attention_mask", "token_type_ids",
+            "position_ids", "inputs_embeds", "labels",
+            "output_attentions", "output_hidden_states", "return_dict",
+        }
+
+        for batch in loader:
+            model.zero_grad(set_to_none=True)
+
+            clean_batch = {
+                k: v.to(self.device)
+                for k, v in batch.items()
+                if isinstance(v, torch.Tensor) and k in VALID_FORWARD_KEYS
+            }
+            clean_batch["output_attentions"] = True
+            clean_batch["return_dict"] = True
+
+            try:
+                outputs = model(**clean_batch)
+
+                batch_entropy_records = self._attention_entropy_from_outputs(outputs)
+                for layer_idx, vals in batch_entropy_records.items():
+                    attention_records_all[layer_idx].extend(vals)
+
+                loss = getattr(outputs, "loss", None)
+                if loss is not None and torch.isfinite(loss):
+                    loss.backward()
+
+            except Exception as e:
+                print(f"[MultiSignal] Forward/backward warning: {e}")
+                continue
+
+        for h in hooks:
+            h.remove()
+
+        layer_activation_norms = []
+        layer_gradient_norms = []
+        layer_attention_entropy = []
+
+        for i in range(self.num_layers):
+            layer_activation_norms.append(self._safe_mean(activation_records.get(i, []), 0.0))
+            layer_gradient_norms.append(self._safe_mean(gradient_records.get(i, []), 0.0))
+            layer_attention_entropy.append(self._safe_mean(attention_records_all.get(i, []), 0.0))
+
+        del model
+        torch.cuda.empty_cache()
+        gc.collect()
+
+        act_norm = self._minmax_normalize(layer_activation_norms)
+        grad_norm = self._minmax_normalize(layer_gradient_norms)
+
+        # Lower entropy means more concentrated attention, so importance is inverse entropy.
+        ent_arr = np.array(layer_attention_entropy, dtype=np.float64)
+        if np.all(ent_arr == 0):
+            attn_importance = np.ones(self.num_layers) * 0.5
+        else:
+            inv_entropy = ent_arr.max() - ent_arr
+            attn_importance = self._minmax_normalize(inv_entropy)
+
+        weight_sum = max(self.w_act + self.w_grad + self.w_attn, 1e-12)
+        w_act = self.w_act / weight_sum
+        w_grad = self.w_grad / weight_sum
+        w_attn = self.w_attn / weight_sum
+
+        importance_scores = (
+            w_act * act_norm
+            + w_grad * grad_norm
+            + w_attn * attn_importance
+        )
+
+        # Convert importance score into rank budget.
+        if importance_scores.sum() <= 0:
+            rank_ratio = np.ones(self.num_layers) / self.num_layers
+        else:
+            rank_ratio = importance_scores / importance_scores.sum()
+
+        raw_ranks = rank_ratio * self.r_budget_total
+        layer_ranks = np.clip(
+            np.round(raw_ranks).astype(int),
+            self.min_rank,
+            self.max_rank,
+        ).tolist()
+
+        boundary_low = self.num_layers // 3
+        boundary_high = (self.num_layers * 2) // 3
+
+        prior_r_bottom = int(round(np.mean(layer_ranks[:boundary_low])))
+        prior_r_middle = int(round(np.mean(layer_ranks[boundary_low:boundary_high])))
+        prior_r_top = int(round(np.mean(layer_ranks[boundary_high:])))
+
+        diversity = (
+            float(np.std(importance_scores) / (np.mean(importance_scores) + 1e-12))
+            if len(importance_scores) > 0 else 0.0
+        )
+
+        print("\n  Layer-wise Multi-Signal Importance:")
+        for i in range(self.num_layers):
+            zone = "bot" if i < boundary_low else ("mid" if i < boundary_high else "top")
+            print(
+                f"    Layer {i:02d} [{zone}] "
+                f"act={layer_activation_norms[i]:8.4f} "
+                f"grad={layer_gradient_norms[i]:10.6f} "
+                f"entropy={layer_attention_entropy[i]:8.4f} "
+                f"score={importance_scores[i]:7.4f} "
+                f"rank={layer_ranks[i]:2d}"
+            )
+
+        print("\n  Multi-Signal Prior Summary:")
+        print(f"    r_bottom : {prior_r_bottom}")
+        print(f"    r_middle : {prior_r_middle}")
+        print(f"    r_top    : {prior_r_top}")
+        print(f"    Diversity: {diversity:.4f}")
+        print("=" * 80)
+
+        return {
+            "source": "multi_signal",
+            "signal_weights": {
+                "activation": float(w_act),
+                "gradient": float(w_grad),
+                "attention_entropy": float(w_attn),
+            },
+            "layer_norms": layer_activation_norms,
+            "layer_gradient_norms": layer_gradient_norms,
+            "layer_attention_entropy": layer_attention_entropy,
+            "layer_importance_scores": [float(x) for x in importance_scores],
+            "layer_ranks": layer_ranks,
+            "prior_r_bottom": prior_r_bottom,
+            "prior_r_middle": prior_r_middle,
+            "prior_r_top": prior_r_top,
+            "diversity": diversity,
+        }
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# Rank Pattern builder
+# Rank Pattern builder + PEFT rank-injection verification
 # ─────────────────────────────────────────────────────────────────────────────
+def canonicalize_peft_module_name(name: str) -> str:
+    """
+    Convert PEFT-wrapper module names to the names expected by LoraConfig.rank_pattern.
+
+    A temporary PEFT model exposes names such as:
+        base_model.model.deberta.encoder.layer.0....
+
+    When LoraConfig is applied to a fresh base model, PEFT matches against:
+        deberta.encoder.layer.0....
+
+    If the wrapper prefix is left in place, PEFT silently falls back to the
+    global `r` for unmatched modules. Therefore all rank-pattern keys are
+    canonicalized before they are stored or injected.
+    """
+    cleaned = str(name)
+
+    # Repeatedly remove only PEFT wrapper prefixes. Do not strip a plain
+    # "model." prefix: some architectures legitimately use it in base names.
+    prefixes = ("base_model.model.", "base_model.")
+    changed = True
+    while changed:
+        changed = False
+        for prefix in prefixes:
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix):]
+                changed = True
+                break
+
+    return cleaned
+
+
 def build_rank_pattern_from_peft_model(
     peft_model, r_bottom: int, r_middle: int, r_top: int, num_layers: int
 ) -> dict:
+    """
+    Build a three-zone rank pattern from a temporary PEFT model.
+
+    Returned keys are canonical base-model names, so they can be passed directly
+    to LoraConfig(rank_pattern=...) on a freshly created model.
+    """
     rank_pattern  = {}
     boundary_low  = num_layers // 3
     boundary_high = (num_layers * 2) // 3
 
     for name, module in peft_model.named_modules():
-        if hasattr(module, 'lora_E') or hasattr(module, 'lora_A'):
-            for layer_idx in range(num_layers):
-                for pat in [
+        if not (hasattr(module, "lora_E") or hasattr(module, "lora_A")):
+            continue
+
+        for layer_idx in range(num_layers):
+            matches_layer = any(
+                pat in name
+                for pat in (
                     f"layer.{layer_idx}.",
                     f"layers.{layer_idx}.",
                     f".{layer_idx}.attention",
-                ]:
-                    if pat in name:
-                        if layer_idx < boundary_low:
-                            r = r_bottom
-                        elif layer_idx < boundary_high:
-                            r = r_middle
-                        else:
-                            r = r_top
+                )
+            )
+            if not matches_layer:
+                continue
 
-                        clean_name = name
-                        double_prefix = "base_model.model.base_model.model."
-                        if double_prefix in clean_name:
-                            clean_name = "base_model.model." + clean_name.split(double_prefix, 1)[1]
+            if layer_idx < boundary_low:
+                rank = r_bottom
+            elif layer_idx < boundary_high:
+                rank = r_middle
+            else:
+                rank = r_top
 
-                        rank_pattern[clean_name] = [r]
-                        break
+            clean_name = canonicalize_peft_module_name(name)
+            rank_pattern[clean_name] = [int(rank)]
+            break
 
     if not rank_pattern:
         print("[rank_pattern] ⚠️ No adapter modules matched; using global target_r.")
     else:
         counts: dict[int, int] = {}
-        for v in rank_pattern.values():
-            key = v[0] if isinstance(v, list) else v
-            counts[key] = counts.get(key, 0) + 1
+        for value in rank_pattern.values():
+            rank = int(value[0] if isinstance(value, (list, tuple)) else value)
+            counts[rank] = counts.get(rank, 0) + 1
         print(
-            f"[rank_pattern] ✅ {len(rank_pattern)} entries — "
-            f"bot={r_bottom}×{counts.get(r_bottom,0)}, "
-            f"mid={r_middle}×{counts.get(r_middle,0)}, "
-            f"top={r_top}×{counts.get(r_top,0)}"
+            f"[rank_pattern] ✅ {len(rank_pattern)} canonical entries — "
+            f"bot={r_bottom}×{counts.get(r_bottom, 0)}, "
+            f"mid={r_middle}×{counts.get(r_middle, 0)}, "
+            f"top={r_top}×{counts.get(r_top, 0)}"
         )
+
     return rank_pattern
 
 
 def normalize_rank_pattern_for_peft(rank_pattern: dict) -> dict:
     """
-    Convert the internal recorded rank_pattern into the format PEFT LoraConfig expects.
+    Convert internal {module_name: [rank]} records into PEFT's
+    {canonical_base_module_name: int_rank} format.
 
-    In this project, build_rank_pattern_from_peft_model() stores values as [rank]
-    for JSON compatibility with earlier AdaLoRA experiments. PEFT LoRA rank_pattern
-    expects {module_name: int_rank}. This helper also filters invalid ranks.
+    This function is intentionally defensive: old checkpoints or temporary PEFT
+    models may still carry `base_model.model.` prefixes.
     """
     cleaned = {}
     if not rank_pattern:
@@ -464,8 +837,22 @@ def normalize_rank_pattern_for_peft(rank_pattern: dict) -> dict:
             rank = int(value[0])
         else:
             rank = int(value)
-        if rank > 0:
-            cleaned[str(key)] = rank
+
+        if rank <= 0:
+            continue
+
+        module_name = canonicalize_peft_module_name(str(key))
+        if not module_name:
+            continue
+
+        previous_rank = cleaned.get(module_name)
+        if previous_rank is not None and previous_rank != rank:
+            raise ValueError(
+                f"Conflicting ranks for canonical module '{module_name}': "
+                f"{previous_rank} vs {rank}"
+            )
+        cleaned[module_name] = rank
+
     return cleaned
 
 
@@ -473,11 +860,111 @@ def summarize_rank_pattern(rank_pattern: dict) -> str:
     """Return a compact string showing how many LoRA modules use each rank."""
     if not rank_pattern:
         return "empty"
+
     counts = {}
     for value in rank_pattern.values():
         rank = int(value[0] if isinstance(value, (list, tuple)) else value)
         counts[rank] = counts.get(rank, 0) + 1
-    return ", ".join(f"r={r}: {c} modules" for r, c in sorted(counts.items()))
+    return ", ".join(f"r={rank}: {count} modules" for rank, count in sorted(counts.items()))
+
+
+def verify_lora_rank_pattern(model, planned_rank_pattern: dict, label: str) -> dict:
+    """
+    Verify that PEFT actually created LoRA A/B matrices with the intended ranks.
+
+    This prevents a silent PEFT fallback to the global `r` when rank-pattern keys
+    do not match the fresh base model. It is run in every BO trial and once
+    before the final Phase-3 training begins.
+
+    Raises RuntimeError on any mismatch so invalid experiments stop immediately.
+    """
+    expected = normalize_rank_pattern_for_peft(planned_rank_pattern)
+    if not expected:
+        raise RuntimeError(f"[{label}] Empty rank_pattern cannot be verified.")
+
+    actual_pattern = {}
+    actual_lora_params = 0
+    shape_errors = []
+
+    for raw_name, module in model.named_modules():
+        lora_a = getattr(module, "lora_A", None)
+        lora_b = getattr(module, "lora_B", None)
+        if lora_a is None or lora_b is None:
+            continue
+
+        adapter_names = set(lora_a.keys()) & set(lora_b.keys())
+        if not adapter_names:
+            continue
+
+        adapter_name = "default" if "default" in adapter_names else sorted(adapter_names)[0]
+        a_weight = lora_a[adapter_name].weight
+        b_weight = lora_b[adapter_name].weight
+
+        # LoRA A: [r, in_features], LoRA B: [out_features, r].
+        rank_a = int(a_weight.shape[0])
+        rank_b = int(b_weight.shape[1])
+        canonical_name = canonicalize_peft_module_name(raw_name)
+
+        if rank_a != rank_b:
+            shape_errors.append(
+                f"{canonical_name}: lora_A rank={rank_a}, lora_B rank={rank_b}"
+            )
+
+        actual_pattern[canonical_name] = rank_a
+        actual_lora_params += int(a_weight.numel() + b_weight.numel())
+
+    expected_keys = set(expected)
+    actual_keys = set(actual_pattern)
+
+    missing = sorted(expected_keys - actual_keys)
+    unexpected = sorted(actual_keys - expected_keys)
+    mismatched = sorted(
+        (
+            key,
+            expected[key],
+            actual_pattern[key],
+        )
+        for key in expected_keys & actual_keys
+        if expected[key] != actual_pattern[key]
+    )
+
+    errors = list(shape_errors)
+    if missing:
+        errors.append("Missing LoRA modules: " + ", ".join(missing[:8]))
+    if unexpected:
+        errors.append("Unexpected/fallback LoRA modules: " + ", ".join(unexpected[:8]))
+    if mismatched:
+        preview = ", ".join(
+            f"{key} expected r={expected_rank}, got r={actual_rank}"
+            for key, expected_rank, actual_rank in mismatched[:8]
+        )
+        errors.append("Rank mismatches: " + preview)
+
+    if errors:
+        details = "\n  - ".join(errors)
+        raise RuntimeError(
+            f"\n[Rank Verification FAILED: {label}]\n"
+            f"  Planned pattern: {summarize_rank_pattern(expected)}\n"
+            f"  Actual pattern : {summarize_rank_pattern(actual_pattern)}\n"
+            f"  - {details}\n"
+            "PEFT did not create the intended layer-wise ranks. "
+            "Do not use this experiment result."
+        )
+
+    verified = {
+        "verified": True,
+        "planned_modules": int(len(expected)),
+        "actual_modules": int(len(actual_pattern)),
+        "lora_params_only": int(actual_lora_params),
+        "actual_rank_pattern": {key: int(actual_pattern[key]) for key in sorted(actual_pattern)},
+    }
+
+    print(
+        f"   [Rank Verify] ✅ {label}: {verified['actual_modules']} modules, "
+        f"{summarize_rank_pattern(actual_pattern)}, "
+        f"LoRA-only params={actual_lora_params:,}"
+    )
+    return verified
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -600,6 +1087,7 @@ class BONASSearch:
         n_startup:       int  = 5,
         eval_steps:      int  = 800,
         local_files_only: bool = False,
+        seed:             int  = 42,
     ):
         self.model_name       = model_name
         self.task_name        = task_name
@@ -613,6 +1101,7 @@ class BONASSearch:
         self.n_startup        = n_startup
         self.eval_steps       = eval_steps
         self.local_files_only = local_files_only
+        self.seed             = seed
         self.target_modules   = resolve_target_modules(model_name)
         self.num_layers       = get_num_hidden_layers(model_name)
 
@@ -744,7 +1233,12 @@ class BONASSearch:
                 rank_pattern=search_rank_pattern if search_rank_pattern else None,
             )
             model = get_peft_model(model, search_peft_cfg)
-            print(f"   [Search] Using layer-wise LoRA "
+            search_rank_verification = verify_lora_rank_pattern(
+                model,
+                search_rank_pattern,
+                label=f"Search trial {trial.number + 1}",
+            )
+            print(f"   [Search] Using verified layer-wise LoRA "
                   f"(fallback_r={config['avg_target_r']}, "
                   f"bot/mid/top={config['r_bottom']}/{config['r_middle']}/{config['r_top']}, "
                   f"drop={config['lora_dropout']:.2f})")
@@ -862,6 +1356,7 @@ class BONASSearch:
                     str(k): (v[0] if isinstance(v, list) else v)
                     for k, v in rank_pattern.items()
                 },
+                "rank_verification": search_rank_verification,
             })
 
             if fitness > self.best_score:
@@ -884,13 +1379,13 @@ class BONASSearch:
 
     def search(self):
         print("\n" + "=" * 80)
-        print("🤖 Phase 1+2: Act-LoRA Informed BO Search  [v4]")
+        print("🤖 Phase 1+2: Prior-Informed BO Search  [v4.3.2 RankFix + Direct Control]")
         print("=" * 80)
 
         sampler = TPESampler(
             n_startup_trials=self.n_startup,
             multivariate=True,
-            seed=42,
+            seed=self.seed,
         )
         pruner = MedianPruner(
             n_startup_trials=max(3, self.n_startup),
@@ -925,7 +1420,7 @@ class BONASSearch:
             "lora_dropout":  0.10,
         }
         study.enqueue_trial(warm_start_params)
-        print(f"  [Warm Start] Act-LoRA prior enqueued as Trial #1:")
+        print(f"  [Warm Start] rank prior enqueued as Trial #1:")
         print(f"    r_bottom={warm_start_params['target_r_bottom']}, "
               f"r_middle={warm_start_params['target_r_middle']}, "
               f"r_top={warm_start_params['target_r_top']}, "
@@ -972,11 +1467,116 @@ class BONASSearch:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# Rank-injection smoke test (no dataset, no BO, no training)
+# ═════════════════════════════════════════════════════════════════════════════
+def run_rank_injection_smoke_test(
+    model_name: str,
+    task_name: str,
+    r_bottom: int,
+    r_middle: int,
+    r_top: int,
+    local_files_only: bool = False,
+):
+    """
+    Build a temporary PEFT model, derive canonical module names, rebuild a clean
+    model with LoraConfig(rank_pattern=...), and verify all actual LoRA A/B shapes.
+
+    This is the fastest way to confirm the rank-injection fix. It performs no
+    dataset loading, BO trials, forward pass, backward pass, or training.
+    """
+    if min(r_bottom, r_middle, r_top) <= 0:
+        raise ValueError("All rank-check values must be positive.")
+
+    is_regression = task_name == "stsb"
+    num_labels = 1 if is_regression else (3 if task_name == "mnli" else 2)
+    target_modules = resolve_target_modules(model_name)
+    num_layers = get_num_hidden_layers(model_name)
+    fallback_r = int(round((r_bottom + r_middle + r_top) / 3))
+    init_r = max(r_bottom, r_middle, r_top, fallback_r)
+
+    print("\n" + "=" * 80)
+    print("🧪 Rank-Injection Smoke Test (no BO / no training)")
+    print("=" * 80)
+    print(f"  Model          : {model_name}")
+    print(f"  Task           : {task_name}")
+    print(f"  Target modules : {target_modules}")
+    print(f"  Requested rank : bottom/middle/top = {r_bottom}/{r_middle}/{r_top}")
+    print(f"  Fallback rank  : {fallback_r}")
+
+    cfg = AutoConfig.from_pretrained(
+        model_name,
+        num_labels=num_labels,
+        local_files_only=local_files_only,
+    )
+
+    temp_model = AutoModelForSequenceClassification.from_pretrained(
+        model_name,
+        config=cfg,
+        local_files_only=local_files_only,
+    )
+    temp_peft_cfg = LoraConfig(
+        task_type=TaskType.SEQ_CLS,
+        r=init_r,
+        lora_alpha=max(init_r, 16),
+        lora_dropout=0.0,
+        target_modules=target_modules,
+    )
+    temp_model = get_peft_model(temp_model, temp_peft_cfg)
+
+    internal_pattern = build_rank_pattern_from_peft_model(
+        temp_model,
+        r_bottom=r_bottom,
+        r_middle=r_middle,
+        r_top=r_top,
+        num_layers=num_layers,
+    )
+    canonical_pattern = normalize_rank_pattern_for_peft(internal_pattern)
+    print(f"  Canonical keys : {list(canonical_pattern.items())[:3]}")
+
+    del temp_model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    test_model = AutoModelForSequenceClassification.from_pretrained(
+        model_name,
+        config=cfg,
+        local_files_only=local_files_only,
+    )
+    test_peft_cfg = LoraConfig(
+        task_type=TaskType.SEQ_CLS,
+        r=fallback_r,
+        lora_alpha=max(init_r, 16),
+        lora_dropout=0.0,
+        target_modules=target_modules,
+        rank_pattern=canonical_pattern,
+    )
+    test_model = get_peft_model(test_model, test_peft_cfg)
+
+    verification = verify_lora_rank_pattern(
+        test_model,
+        canonical_pattern,
+        label="standalone rank-injection smoke test",
+    )
+    trainable, total = print_param_summary(test_model, "Smoke Test Model")
+    print(f"  Verified LoRA-only params : {verification['lora_params_only']:,}")
+    print(f"  All trainable params      : {trainable:,}")
+    print(f"  Total params              : {total:,}")
+    print("✅ Smoke test passed. The rank pattern is truly applied.")
+    print("=" * 80)
+
+    del test_model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # Main
 # ═════════════════════════════════════════════════════════════════════════════
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description="AdaLoRA + Act-LoRA Prior + BO NAS  v4.2")
+    parser = argparse.ArgumentParser(description="AdaLoRA + Multi-Signal Prior + BO NAS  v4.3.2 RankFix + Direct Control")
     parser.add_argument("--model_name",        type=str,  default="bert-base-uncased")
     parser.add_argument("--task_name",         type=str,  default="sst2")
     parser.add_argument("--use_adalora",       action="store_true", default=False)
@@ -994,10 +1594,66 @@ def main():
         help="正式訓練 epoch 數（會被 TASK_EPOCHS 自動覆蓋）")
     parser.add_argument("--seed",              type=int,  default=42)
     parser.add_argument("--local_files_only",  action="store_true", default=False)
+    parser.add_argument(
+        "--rank_check_only",
+        action="store_true",
+        default=False,
+        help="Only verify PEFT layer-wise rank injection; no dataset, BO, or training.",
+    )
+    parser.add_argument("--check_r_bottom", type=int, default=4)
+    parser.add_argument("--check_r_middle", type=int, default=3)
+    parser.add_argument("--check_r_top",    type=int, default=9)
+    parser.add_argument(
+        "--direct_rank_control",
+        action="store_true",
+        default=False,
+        help="Skip Phase 0 and BO; train one fixed, verified three-zone LoRA rank pattern.",
+    )
+    parser.add_argument("--direct_r_bottom", type=int, default=None,
+                        help="Fixed rank for encoder layers 0-3 when --direct_rank_control is used.")
+    parser.add_argument("--direct_r_middle", type=int, default=None,
+                        help="Fixed rank for encoder layers 4-7 when --direct_rank_control is used.")
+    parser.add_argument("--direct_r_top", type=int, default=None,
+                        help="Fixed rank for encoder layers 8-11 when --direct_rank_control is used.")
+    parser.add_argument("--direct_lora_alpha", type=int, default=16,
+                        help="Fixed LoRA alpha for --direct_rank_control.")
+    parser.add_argument("--direct_learning_rate", type=float, default=2e-5,
+                        help="Fixed adapter learning rate for --direct_rank_control.")
+    parser.add_argument("--direct_lora_dropout", type=float, default=0.10,
+                        help="Fixed LoRA dropout for --direct_rank_control.")
+    parser.add_argument(
+        "--prior_strategy",
+        type=str,
+        default="multi_signal",
+        choices=["activation", "multi_signal"],
+        help="Rank prior strategy: activation uses activation norm only; multi_signal uses activation + gradient + attention entropy.",
+    )
+    parser.add_argument("--signal_w_act",  type=float, default=0.4)
+    parser.add_argument("--signal_w_grad", type=float, default=0.4)
+    parser.add_argument("--signal_w_attn", type=float, default=0.2)
     args = parser.parse_args()
 
     if args.use_lora:
         args.use_adalora = False
+
+    if args.direct_rank_control:
+        direct_ranks = (
+            args.direct_r_bottom,
+            args.direct_r_middle,
+            args.direct_r_top,
+        )
+        if any(rank is None for rank in direct_ranks):
+            parser.error(
+                "--direct_rank_control requires --direct_r_bottom, "
+                "--direct_r_middle, and --direct_r_top."
+            )
+        if any(int(rank) <= 0 for rank in direct_ranks):
+            parser.error("All direct ranks must be positive integers.")
+        if args.use_adalora:
+            parser.error(
+                "--direct_rank_control supports fixed LoRA only; "
+                "do not add --use_adalora."
+            )
 
     set_seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
@@ -1007,6 +1663,17 @@ def main():
 
     print(f"[Device]  {device}")
     print(f"[Modules] {target_modules}")
+
+    if args.rank_check_only:
+        run_rank_injection_smoke_test(
+            model_name=args.model_name,
+            task_name=args.task_name,
+            r_bottom=args.check_r_bottom,
+            r_middle=args.check_r_middle,
+            r_top=args.check_r_top,
+            local_files_only=args.local_files_only,
+        )
+        return
 
     # ── 改動一：Task-Aware Rank Budget ──────────────────────────────────────
     if args.task_name in TASK_RANK_BUDGET:
@@ -1053,46 +1720,187 @@ def main():
     print(f"Train subset: {len(train_subset)}, Eval subset: {len(eval_subset)}")
 
     # ════════════════════════════════════════════════════════════════════════
-    # Phase 0：Act-LoRA 激活範數測量
+    # Phase 0：Rank prior measurement (or fixed direct-control ranks)
     # ════════════════════════════════════════════════════════════════════════
-    measurer = ActivationNormMeasurer(
-        model_name       = args.model_name,
-        task_name        = args.task_name,
-        tokenizer        = tokenizer,
-        probe_dataset    = train_subset,
-        device           = device,
-        num_layers       = num_layers,
-        n_probe_samples  = args.n_probe_samples,
-        r_budget_total   = args.r_budget_total,   # ← 已被改動一覆蓋
-        local_files_only = args.local_files_only,
-    )
-    act_prior = measurer.measure()
+    if args.direct_rank_control:
+        direct_total_rank = (num_layers // 3) * (
+            int(args.direct_r_bottom)
+            + int(args.direct_r_middle)
+            + int(args.direct_r_top)
+        )
+        act_prior = {
+            "source": "direct_rank_control",
+            "signal_weights": None,
+            "layer_norms": [],
+            "layer_gradient_norms": [],
+            "layer_attention_entropy": [],
+            "layer_importance_scores": [],
+            "layer_ranks": [],
+            "prior_r_bottom": int(args.direct_r_bottom),
+            "prior_r_middle": int(args.direct_r_middle),
+            "prior_r_top": int(args.direct_r_top),
+            "diversity": 0.0,
+            "note": (
+                "Fixed control configuration. Phase 0 prior measurement and "
+                "Bayesian optimization were intentionally skipped."
+            ),
+        }
+        print("\n" + "=" * 80)
+        print("🧪 Direct Rank-Control Mode (no Phase 0 / no BO)")
+        print("=" * 80)
+        print(
+            f"  Fixed rank pattern : "
+            f"{args.direct_r_bottom}/{args.direct_r_middle}/{args.direct_r_top}"
+        )
+        print(f"  Layer-rank total   : {direct_total_rank}")
+        print(f"  Target budget      : {args.r_budget_total}")
+        if direct_total_rank != args.r_budget_total:
+            print(
+                "  ⚠️ Warning: direct pattern total differs from r_budget_total. "
+                "This is allowed, but it is not a parameter-matched control."
+            )
+        print(
+            f"  Fixed hyperparams  : alpha={args.direct_lora_alpha}, "
+            f"lr={args.direct_learning_rate:.2e}, "
+            f"dropout={args.direct_lora_dropout:.2f}"
+        )
+        print("=" * 80)
+    else:
+        if args.prior_strategy == "multi_signal":
+            measurer = MultiSignalRankMeasurer(
+                model_name       = args.model_name,
+                task_name        = args.task_name,
+                tokenizer        = tokenizer,
+                probe_dataset    = train_subset,
+                device           = device,
+                num_layers       = num_layers,
+                n_probe_samples  = args.n_probe_samples,
+                r_budget_total   = args.r_budget_total,
+                local_files_only = args.local_files_only,
+                w_act            = args.signal_w_act,
+                w_grad           = args.signal_w_grad,
+                w_attn           = args.signal_w_attn,
+            )
+        else:
+            measurer = ActivationNormMeasurer(
+                model_name       = args.model_name,
+                task_name        = args.task_name,
+                tokenizer        = tokenizer,
+                probe_dataset    = train_subset,
+                device           = device,
+                num_layers       = num_layers,
+                n_probe_samples  = args.n_probe_samples,
+                r_budget_total   = args.r_budget_total,
+                local_files_only = args.local_files_only,
+            )
+        act_prior = measurer.measure()
+        if "source" not in act_prior:
+            act_prior["source"] = args.prior_strategy
 
     with open(os.path.join(args.output_dir, "act_prior.json"), "w") as f:
         json.dump(act_prior, f, indent=2)
-    print(f"\n💾 Act-LoRA prior saved to {args.output_dir}/act_prior.json")
+    print(f"\n💾 Rank prior saved to {args.output_dir}/act_prior.json")
 
     # ════════════════════════════════════════════════════════════════════════
-    # Phase 1+2：BO 搜索
+    # Phase 1+2：BO search, or a fixed direct-control rank pattern
     # ════════════════════════════════════════════════════════════════════════
-    searcher = BONASSearch(
-        model_name       = args.model_name,
-        task_name        = args.task_name,
-        tokenizer        = tokenizer,
-        train_dataset    = train_subset,
-        eval_dataset     = eval_subset,
-        device           = device,
-        act_prior        = act_prior,
-        use_adalora      = args.use_adalora,
-        n_trials         = args.n_trials,
-        n_startup        = args.n_startup,
-        eval_steps       = args.eval_steps,       # ← 已被改動二B覆蓋
-        local_files_only = args.local_files_only,
-    )
-    best_config, best_score, best_search_params, best_rank_pattern = searcher.search()
+    if args.direct_rank_control:
+        is_regression_direct = args.task_name == "stsb"
+        num_labels_direct = 1 if is_regression_direct else (
+            3 if args.task_name == "mnli" else 2
+        )
+        direct_cfg = AutoConfig.from_pretrained(
+            args.model_name,
+            num_labels=num_labels_direct,
+            local_files_only=args.local_files_only,
+        )
+        temp_model = AutoModelForSequenceClassification.from_pretrained(
+            args.model_name,
+            config=direct_cfg,
+            local_files_only=args.local_files_only,
+        )
+        temp_peft_cfg = LoraConfig(
+            task_type=TaskType.SEQ_CLS,
+            r=max(
+                int(args.direct_r_bottom),
+                int(args.direct_r_middle),
+                int(args.direct_r_top),
+            ),
+            lora_alpha=int(args.direct_lora_alpha),
+            lora_dropout=float(args.direct_lora_dropout),
+            target_modules=target_modules,
+        )
+        temp_model = get_peft_model(temp_model, temp_peft_cfg)
+        best_rank_pattern = build_rank_pattern_from_peft_model(
+            temp_model,
+            int(args.direct_r_bottom),
+            int(args.direct_r_middle),
+            int(args.direct_r_top),
+            num_layers,
+        )
+        if not best_rank_pattern:
+            raise RuntimeError("Direct rank-control failed to build a rank_pattern.")
+        del temp_model
+        torch.cuda.empty_cache()
+        gc.collect()
+
+        avg_r = int(round((
+            int(args.direct_r_bottom)
+            + int(args.direct_r_middle)
+            + int(args.direct_r_top)
+        ) / 3.0))
+        best_config = {
+            "lora_r": max(
+                int(args.direct_r_bottom),
+                int(args.direct_r_middle),
+                int(args.direct_r_top),
+            ),
+            "lora_alpha": int(args.direct_lora_alpha),
+            "learning_rate": float(args.direct_learning_rate),
+            "avg_target_r": avg_r,
+            "r_bottom": int(args.direct_r_bottom),
+            "r_middle": int(args.direct_r_middle),
+            "r_top": int(args.direct_r_top),
+            "tinit_ratio": 0.0,
+            "tfinal_ratio": 0.0,
+            "lora_dropout": float(args.direct_lora_dropout),
+            "orth_reg_weight": 0.0,
+            "debug_info": (
+                "direct-control "
+                f"target(bot/mid/top)="
+                f"{args.direct_r_bottom}/{args.direct_r_middle}/{args.direct_r_top}, "
+                f"alpha={args.direct_lora_alpha}, "
+                f"lr={args.direct_learning_rate:.2e}, "
+                f"drop={args.direct_lora_dropout:.2f}"
+            ),
+        }
+        best_score = None
+        best_search_params = 0
+        search_history = []
+        print("\n[Direct Control] BO skipped. Using fixed verified rank pattern:")
+        print(f"  {summarize_rank_pattern(best_rank_pattern)}")
+    else:
+        searcher = BONASSearch(
+            model_name       = args.model_name,
+            task_name        = args.task_name,
+            tokenizer        = tokenizer,
+            train_dataset    = train_subset,
+            eval_dataset     = eval_subset,
+            device           = device,
+            act_prior        = act_prior,
+            use_adalora      = args.use_adalora,
+            n_trials         = args.n_trials,
+            n_startup        = args.n_startup,
+            eval_steps       = args.eval_steps,
+            local_files_only = args.local_files_only,
+            seed             = args.seed,
+        )
+        best_config, best_score, best_search_params, best_rank_pattern = searcher.search()
+        search_history = searcher.history
 
     with open(os.path.join(args.output_dir, "search_results.json"), "w") as f:
         json.dump({
+            "mode": "direct_rank_control" if args.direct_rank_control else "bo_search",
             "best_config":       best_config,
             "best_score":        best_score,
             "best_params_count": best_search_params,
@@ -1101,16 +1909,16 @@ def main():
                 for k, v in best_rank_pattern.items()
             },
             "act_prior":  act_prior,
-            "history":    searcher.history,
+            "history":    search_history,
             "args":       vars(args),
         }, f, indent=2, default=str)
-    print(f"\n💾 Search results saved to {args.output_dir}/search_results.json")
+    print(f"\n💾 Search/control results saved to {args.output_dir}/search_results.json")
 
     # ════════════════════════════════════════════════════════════════════════
     # Phase 3：正式訓練
     # ════════════════════════════════════════════════════════════════════════
     print("\n" + "=" * 80)
-    print("🚀 Phase 3: Full Training with Best Configuration  [v4]")
+    print("🚀 Phase 3: Full Training with Best Configuration  [v4.3.2 RankFix + Direct Control]")
     print("=" * 80)
 
     is_regression = args.task_name == "stsb"
@@ -1118,9 +1926,6 @@ def main():
 
     cfg   = AutoConfig.from_pretrained(args.model_name, num_labels=num_labels,
                                        local_files_only=args.local_files_only)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        args.model_name, config=cfg, local_files_only=args.local_files_only
-    )
 
     train_batch_size = 16
     steps_per_epoch  = len(raw_datasets["train"]) // (train_batch_size * 2)
@@ -1137,6 +1942,11 @@ def main():
 
     avg_r        = best_config.get("avg_target_r", best_config["lora_r"])
     best_dropout = best_config.get("lora_dropout", 0.1)
+    phase3_rank_pattern = {}
+    phase3_rank_verification = {
+        "verified": False,
+        "reason": "AdaLoRA mode does not use fixed LoRA rank_pattern injection.",
+    }
 
     if args.use_adalora:
         tinit_full  = max(200, min(int(total_step * best_config["tinit_ratio"]), total_step // 3))
@@ -1179,6 +1989,7 @@ def main():
             )
             print(f"[Phase 3] LoRA Layer-wise rank_pattern injected")
             print(f"[Phase 3] Rank Pattern Summary: {summarize_rank_pattern(phase3_rank_pattern)}")
+            print(f"[Phase 3] Canonical key sample: {list(phase3_rank_pattern.items())[:3]}")
         else:
             peft_config = LoraConfig(
                 task_type      = TaskType.SEQ_CLS,
@@ -1194,16 +2005,24 @@ def main():
         print(f"[Phase 3] LoRA: fallback_r={avg_r}, alpha={best_config['lora_alpha']}, "
               f"dropout={best_dropout:.2f}")
 
-    print(f"[Phase 3] Act-LoRA + BO informed rank: "
+    print(f"[Phase 3] Prior + BO informed rank: "
           f"bot={best_config['r_bottom']}, mid={best_config['r_middle']}, "
           f"top={best_config['r_top']} → fallback_avg={avg_r}")
     print(f"[Phase 3] ✅ rank_pattern is injected for LoRA final training when available")
+    print(f"[Phase 3] 🔒 Actual LoRA A/B shapes will be verified before training starts.")
 
     model = AutoModelForSequenceClassification.from_pretrained(
         args.model_name, config=cfg, local_files_only=args.local_files_only
     )
     model = get_peft_model(model, peft_config)
     print(f"✅ PEFT model built")
+
+    if not args.use_adalora:
+        phase3_rank_verification = verify_lora_rank_pattern(
+            model,
+            phase3_rank_pattern,
+            label="Phase 3 final model",
+        )
 
     for name, param in model.named_parameters():
         if "classifier" in name or "score" in name:
@@ -1322,11 +2141,14 @@ def main():
     )
 
     print("\n" + "=" * 80)
-    print("📊 Final Benchmark Report  [v4 — Task-Aware Act-LoRA Informed BO]")
+    print("📊 Final Benchmark Report  [v4.3.1 — Verified Layer-wise Multi-Signal LoRA]")
     print("=" * 80)
     print(f"Best Config         : {best_config['debug_info']}")
-    print(f"BO Trials           : {args.n_trials} (startup={args.n_startup})")
-    print(f"Act-LoRA Prior      : bot={act_prior['prior_r_bottom']}, "
+    if args.direct_rank_control:
+        print("BO Trials           : skipped (direct rank-control mode)")
+    else:
+        print(f"BO Trials           : {args.n_trials} (startup={args.n_startup})")
+    print(f"Rank Prior          : bot={act_prior['prior_r_bottom']}, "
           f"mid={act_prior['prior_r_middle']}, top={act_prior['prior_r_top']}, "
           f"diversity={act_prior['diversity']:.3f}")
     print(f"Best lora_dropout   : {best_config.get('lora_dropout', 0.1):.2f}")
@@ -1359,16 +2181,18 @@ def main():
         "final_accuracy": float(final_acc),
         "best_config": best_config,
         "act_prior": act_prior,
-        "phase3_rank_pattern_injected": bool((not args.use_adalora) and best_rank_pattern),
-        "phase3_rank_pattern_summary": summarize_rank_pattern(best_rank_pattern),
+        "phase3_rank_pattern_injected": bool((not args.use_adalora) and phase3_rank_pattern),
+        "phase3_rank_pattern_summary": summarize_rank_pattern(phase3_rank_pattern),
         "phase3_rank_pattern": {
-            str(k): int(v[0] if isinstance(v, (list, tuple)) else v)
-            for k, v in best_rank_pattern.items()
+            str(k): int(v) for k, v in phase3_rank_pattern.items()
         },
+        "phase3_rank_verification": phase3_rank_verification,
         "trainable_before": int(full_trainable),
         "trainable_after": int(post_trainable),
         "total_params": int(post_total),
-        "bo_search_best_params": int(best_search_params),
+        "bo_search_best_params": (
+            int(post_trainable) if args.direct_rank_control else int(best_search_params)
+        ),
         "baseline_accuracy": float(baseline_acc),
         "baseline_params": int(baseline_params),
         "accuracy_diff": float(final_acc - baseline_acc),
@@ -1386,7 +2210,10 @@ def main():
           f"({100.0*full_trainable/full_total:.4f}%)")
     print(f"   Trainable (after) : {post_trainable:>12,}")
     print(f"   Total             : {post_total:>12,}")
-    print(f"   BO Search best    : {best_search_params:>12,}")
+    if args.direct_rank_control:
+        print(f"   Direct control    : {post_trainable:>12,}")
+    else:
+        print(f"   BO Search best    : {best_search_params:>12,}")
     print(f"   Baseline          : {baseline_params:>12,}")
     print()
     param_diff = post_trainable - baseline_params
