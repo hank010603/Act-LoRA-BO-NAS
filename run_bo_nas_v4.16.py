@@ -52,6 +52,10 @@ v4.14 extension (search-range fix, on top of v4.7/v4.12):
     instead of only ever being discussed.
 """
 from __future__ import annotations
+import sys
+sys.path.insert(0, "/home/m143140016/adalora/Act-LoRA-BO-NAS")
+import patch_load_local_glue
+
 
 import argparse
 import gc
@@ -204,7 +208,7 @@ def target_suffixes(model_name: str) -> List[str]:
     if "deberta" in name:
         return ["in_proj", "pos_proj", "pos_q_proj"]
 
-    return ["query", "value"]
+    return ["query", "key", "value", "output.dense", "intermediate.dense"] if os.environ.get("FULL_MODULE_SCOPE") == "1" else ["query", "value"]
 
 
 def canonical(name: str) -> str:
@@ -1204,6 +1208,9 @@ class FisherMeasurer:
 
     @staticmethod
     def family(name: str) -> str:
+        import os as _os
+        if _os.environ.get("DISABLE_FAMILY_GROUPING") == "1":
+            return "__all__"
         for suffix in (
             "query_proj",
             "key_proj",
@@ -1212,6 +1219,14 @@ class FisherMeasurer:
         ):
             if name.endswith(suffix):
                 return suffix
+        # Distinguish FFN intermediate/output from attention output,
+        # since all three end in bare '.dense' otherwise.
+        if name.endswith("intermediate.dense"):
+            return "intermediate.dense"
+        if name.endswith("attention.output.dense"):
+            return "attention.output.dense"
+        if name.endswith("output.dense"):
+            return "output.dense"
 
         return name.rsplit(".", 1)[-1]
 
@@ -1583,6 +1598,56 @@ class FisherMeasurer:
         clear_memory()
 
         return stats, costs, diagnostic
+
+
+def filter_module_types(
+    stats: Mapping[str, FisherStat],
+    costs: Mapping[str, int],
+    n_module_types: int,
+) -> Tuple[Dict[str, FisherStat], Dict[str, int], Dict[str, Any]]:
+    """Keep only the top-N module *types* (families) by aggregate Fisher
+    utility, dropping entire families (e.g. all intermediate.dense modules
+    across all layers) that contribute little overall. n_module_types=6
+    (the max) keeps all families and is a no-op, preserving prior behavior.
+    """
+    family_groups: Dict[str, List[str]] = defaultdict(list)
+    for name in stats:
+        family_groups[FisherMeasurer.family(name)].append(name)
+
+    family_medians = {
+        fam: float(np.median([stats[n].score for n in members]))
+        for fam, members in family_groups.items()
+    }
+
+    ranked_families = sorted(
+        family_medians, key=lambda f: family_medians[f], reverse=True
+    )
+    kept_families = set(ranked_families[: max(1, int(n_module_types))])
+    dropped_families = set(family_medians) - kept_families
+
+    kept_stats = {
+        name: stat
+        for name, stat in stats.items()
+        if FisherMeasurer.family(name) in kept_families
+    }
+    kept_costs = {
+        name: cost
+        for name, cost in costs.items()
+        if name in kept_stats
+    }
+
+    info = {
+        "family_medians": family_medians,
+        "kept_families": sorted(kept_families),
+        "dropped_families": sorted(dropped_families),
+        "modules_before": len(stats),
+        "modules_after": len(kept_stats),
+    }
+    print("\n[Module-type filter] kept=" + str(sorted(kept_families)) +
+          " dropped=" + str(sorted(dropped_families)) +
+          " (" + str(len(kept_stats)) + "/" + str(len(stats)) + " modules retained)")
+    return kept_stats, kept_costs, info
+
 
 
 def shrink_fisher_scores(
@@ -2283,6 +2348,14 @@ def parse_reallocation_checkpoints(spec: str) -> List[float]:
     return sorted(set(fractions))
 
 
+class OptunaPruningCallback(TrainerCallback):
+    """Reports the running inner-dev metric to Optuna after every evaluation
+    and raises optuna.TrialPruned() if the trial is judged unpromising.
+
+    Only usable with single-objective studies; Optuna's built-in pruners are
+    not designed for multi-objective studies, so callers must disable pruning
+    when --multi_objective is set (this is enforced in MainBOSearch.run).
+    """
 
     def __init__(self, trial: "optuna.Trial", metric_key: str):
         self.trial = trial
@@ -3993,6 +4066,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=6,
     )
+    parser.add_argument(
+        "--n_module_types",
+        type=int,
+        default=6,
+        help="Keep only the top-N module families by aggregate Fisher utility; 6 (max) keeps all, no-op.",
+    )
 
     parser.add_argument(
         "--param_penalty_weight",
@@ -4548,6 +4627,11 @@ def main() -> None:
         stats,
         enable=args.enable_score_shrinkage,
         tau=args.shrinkage_tau,
+    )
+    stats, costs, module_type_filter_info = filter_module_types(
+        stats,
+        costs,
+        args.n_module_types,
     )
 
     dynamic_min, dynamic_max, dynamic_range_info = adjust_avg_rank_range(
