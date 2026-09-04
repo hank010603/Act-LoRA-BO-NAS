@@ -1650,6 +1650,89 @@ def filter_module_types(
 
 
 
+class EMAFisherTracker:
+    """Continuously updates an exponential-moving-average Fisher
+    importance score for each LoRA module using every real Phase-2
+    training step gradient (not a separate probe pass). Installed as
+    persistent forward+backward hooks for the duration of one training
+    segment, removed afterward. At a reallocation checkpoint, this
+    tracker'''s accumulated scores are used directly instead of running
+    a fresh, independent Fisher probe -- this is the v4.17 continuous
+    variant of the v4.16 discrete-checkpoint reallocation.
+    """
+
+    def __init__(self, model, names, beta):
+        self.names = list(names)
+        self.beta = float(beta)
+        self.ema_log_scores = {name: None for name in self.names}
+        self.mask = None
+        self._hooks = []
+        modules_by_name = {canonical(n): m for n, m in model.named_modules()}
+        for name in self.names:
+            module = modules_by_name[name]
+            self._hooks.append(
+                module.register_forward_hook(self._make_hook(name))
+            )
+
+    def _make_hook(self, key):
+        def hook(_module, inputs, output):
+            if not inputs or not isinstance(inputs[0], torch.Tensor):
+                return
+            y = output[0] if isinstance(output, tuple) else output
+            if not isinstance(y, torch.Tensor) or not y.requires_grad:
+                return
+            x_energy = inputs[0].detach().float().square().mean()
+
+            def grad_hook(gradient, x_energy=x_energy, key=key):
+                value = float(
+                    (x_energy * gradient.detach().float().square().mean())
+                    .detach().cpu()
+                )
+                if not math.isfinite(value):
+                    return
+                log_value = math.log(value + EPS)
+                if self.ema_log_scores[key] is None:
+                    self.ema_log_scores[key] = log_value
+                else:
+                    self.ema_log_scores[key] = (
+                        self.beta * self.ema_log_scores[key]
+                        + (1.0 - self.beta) * log_value
+                    )
+            y.register_hook(grad_hook)
+        return hook
+
+    def set_mask(self, mask):
+        self.mask = mask
+
+    def remove(self):
+        for h in self._hooks:
+            h.remove()
+        self._hooks = []
+
+    def has_scores(self):
+        return any(v is not None for v in self.ema_log_scores.values())
+
+    def to_stats(self, costs):
+        lcbs = {
+            name: (val if val is not None else 0.0)
+            for name, val in self.ema_log_scores.items()
+        }
+        scores = FisherMeasurer.balanced_scores(lcbs)
+        return {
+            name: FisherStat(
+                module_name=name,
+                per_rank_cost=costs[name],
+                fisher_values=[],
+                log_fisher_mean=lcbs[name],
+                log_fisher_se=0.0,
+                lcb=lcbs[name],
+                score=scores[name],
+                raw_score=scores[name],
+            )
+            for name in self.names
+        }
+
+
 def shrink_fisher_scores(
     stats: Mapping[str, FisherStat],
     enable: bool,
@@ -3703,6 +3786,14 @@ def final_train(
             data_seed=args.seed,
         )
 
+        use_ema = bool(getattr(args, "enable_ema_fisher_tracking", False))
+        ema_tracker = None
+        if use_ema:
+            ema_tracker = EMAFisherTracker(
+                model,
+                sorted(current_pattern),
+                beta=float(getattr(args, "ema_fisher_beta", 0.9)),
+            )
         trainer = Trainer(
             model=model,
             args=training_args,
@@ -3715,6 +3806,8 @@ def final_train(
         )
 
         trainer.train()
+        if ema_tracker is not None:
+            ema_tracker.remove()
         completed_steps = segment_end
 
         is_last_segment = segment_index == len(segment_end_steps)
@@ -3738,21 +3831,27 @@ def final_train(
             f"({completed_steps/total_steps*100:.0f}% of training)"
         )
 
-        probe_names = sorted(current_pattern)
-        probe_measurer = FisherMeasurer(args, train, device, targets)
+        if use_ema and ema_tracker is not None and ema_tracker.has_scores():
+            print(f"  [EMA] using continuously-accumulated Fisher scores "
+                  f"instead of a fresh probe at step {completed_steps}")
+            new_raw_stats = ema_tracker.to_stats(costs)
+            new_redundancy = redundancy
+        else:
+            probe_names = sorted(current_pattern)
+            probe_measurer = FisherMeasurer(args, train, device, targets)
 
-        new_raw_stats, new_redundancy, _probe_diag = probe_measurer.probe_model(
-            model,
-            probe_names,
-            costs,
-            dataset=train,
-            n_probe_samples=int(
-                getattr(args, "reallocation_probe_samples", 128)
-            ),
-            probe_batch_size=args.probe_batch_size,
-            confidence_lambda=args.confidence_lambda,
-            label=f"realloc@{completed_steps}",
-        )
+            new_raw_stats, new_redundancy, _probe_diag = probe_measurer.probe_model(
+                model,
+                probe_names,
+                costs,
+                dataset=train,
+                n_probe_samples=int(
+                    getattr(args, "reallocation_probe_samples", 128)
+                ),
+                probe_batch_size=args.probe_batch_size,
+                confidence_lambda=args.confidence_lambda,
+                label=f"realloc@{completed_steps}",
+            )
 
         # Reuse the same shrinkage setting as Phase 0, so a reallocation
         # checkpoint is exactly as (dis)trustful of noisy modules as the
@@ -4364,6 +4463,31 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    parser.add_argument(
+        "--enable_ema_fisher_tracking",
+        action="store_true",
+        help=(
+            "v4.17: instead of re-probing with a fresh, independent Fisher "
+            "pass at each --enable_dynamic_reallocation checkpoint, "
+            "continuously accumulate an exponential-moving-average "
+            "importance score for every module using the real gradients "
+            "from every Phase-2 training step (near-zero extra cost, via "
+            "forward+backward hooks). At each checkpoint, the accumulated "
+            "EMA score is used directly instead of a separate probe pass. "
+            "Only takes effect together with --enable_dynamic_reallocation; "
+            "with it off, this flag has no effect."
+        ),
+    )
+    parser.add_argument(
+        "--ema_fisher_beta",
+        type=float,
+        default=0.9,
+        help=(
+            "EMA decay for --enable_ema_fisher_tracking: "
+            "new_score = beta*old_score + (1-beta)*current_step_score. "
+            "Matches DoRA's own sensitivity_beta default (0.9)."
+        ),
+    )
     parser.add_argument(
         "--reallocation_use_stale_redundancy",
         action="store_true",
