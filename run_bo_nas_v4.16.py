@@ -198,11 +198,18 @@ def target_suffixes(model_name: str) -> List[str]:
     name = model_name.lower()
 
     if "deberta-v3" in name or ("deberta" in name and "v3" in name):
+        if os.environ.get("FULL_MODULE_SCOPE") == "1":
+            return [
+                "query_proj",
+                "key_proj",
+                "value_proj",
+                "attention.output.dense",
+                "intermediate.dense",
+                "output.dense",
+            ]
         return [
             "query_proj",
-            "key_proj",
             "value_proj",
-            "pos_query_proj",
         ]
 
     if "deberta" in name:
@@ -1578,25 +1585,37 @@ class FisherMeasurer:
 
         self.warmup(model)
 
-        stats, redundancy, probe_diagnostic = self.probe_model(
-            model,
-            names,
-            costs,
-            dataset=self.train,
-            n_probe_samples=args.n_probe_samples,
-            probe_batch_size=args.probe_batch_size,
-            confidence_lambda=args.confidence_lambda,
-            label="Phase 0",
-        )
-
-        diagnostic = {
-            **probe_diagnostic,
-            "warmup_steps": args.warmup_steps,
-        }
+        use_dora_scoring = bool(getattr(args, "enable_dora_style_scoring", False))
+        if use_dora_scoring:
+            print(
+                "\n[DoRA-style scoring] using actual weight-update "
+                "contribution ratio instead of gradient-based Fisher probe"
+            )
+            stats = dora_style_scores(model, names, costs)
+            diagnostic = {
+                "actual_target_modules": list(names),
+                "module_costs": dict(costs),
+                "scoring_method": "dora_style_contribution_ratio",
+                "warmup_steps": args.warmup_steps,
+            }
+        else:
+            stats, redundancy, probe_diagnostic = self.probe_model(
+                model,
+                names,
+                costs,
+                dataset=self.train,
+                n_probe_samples=args.n_probe_samples,
+                probe_batch_size=args.probe_batch_size,
+                confidence_lambda=args.confidence_lambda,
+                label="Phase 0",
+            )
+            diagnostic = {
+                **probe_diagnostic,
+                "warmup_steps": args.warmup_steps,
+            }
 
         del model
         clear_memory()
-
         return stats, costs, diagnostic
 
 
@@ -1731,6 +1750,275 @@ class EMAFisherTracker:
             )
             for name in self.names
         }
+
+
+def budget_at_step(
+    step: int,
+    total_steps: int,
+    initial_budget: int,
+    target_budget: int,
+    ti_fraction: float = 0.1,
+    tf_fraction: float = 0.2,
+) -> int:
+    """AdaLoRA's own global budget scheduler (Appendix A): warm up at
+    initial_budget for the first ti_fraction of training, then a cubic
+    decay down to target_budget by (1 - tf_fraction) of training, then
+    hold at target_budget for the final tf_fraction (final fine-tuning
+    with the settled rank distribution).
+    """
+    ti = int(total_steps * ti_fraction)
+    tf = int(total_steps * tf_fraction)
+    decay_end = total_steps - tf
+
+    if step < ti:
+        return int(initial_budget)
+    if step >= decay_end:
+        return int(target_budget)
+
+    progress = (step - ti) / max(1, (decay_end - ti))
+    remaining_fraction = (1.0 - progress) ** 3
+    budget = target_budget + (initial_budget - target_budget) * remaining_fraction
+    return int(round(budget))
+
+
+def compute_random_dimension_importance(
+    wrappers: Mapping[str, "MaskedLoraLinear"],
+    ema_state: Dict[str, torch.Tensor],
+    beta: float = 0.9,
+) -> Dict[str, torch.Tensor]:
+    """Ablation control: same interface as compute_fisher_dimension_importance,
+    but assigns each rank dimension a uniformly random score instead of a
+    gradient-based Fisher score. Used to isolate whether the Fisher signal
+    itself -- not just the dynamic-pruning framework, budget schedule, or
+    search over other hyperparameters -- is responsible for the observed
+    results. No EMA smoothing is meaningful for pure noise, but ema_state
+    is kept and updated the same way for a fair comparison (same code
+    path, same call signature, same random draw distribution regenerated
+    each call).
+    """
+    with torch.no_grad():
+        for name, wrapper in wrappers.items():
+            adapter = next(iter(wrapper.wrapped.lora_A.keys()))
+            a_weight = wrapper.wrapped.lora_A[adapter].weight
+            rank = a_weight.shape[0]
+
+            current = torch.rand(rank, device=a_weight.device)
+
+            if name not in ema_state:
+                ema_state[name] = current.clone()
+            else:
+                ema_state[name] = beta * ema_state[name] + (1.0 - beta) * current
+
+    return {name: scores.clone() for name, scores in ema_state.items()}
+
+
+def compute_fisher_dimension_importance(
+    wrappers: Mapping[str, "MaskedLoraLinear"],
+    ema_state: Dict[str, torch.Tensor],
+    beta: float = 0.9,
+) -> Dict[str, torch.Tensor]:
+    """Per-dimension Fisher-style importance: for each rank dimension,
+    accumulate an EMA of (grad_A_row^2 + grad_B_col^2) using the real
+    gradients from the current training step's backward() pass. This is
+    the dynamic-pruning-loop analogue of the project's original Fisher
+    probe idea (sensitivity to loss, not just learned weight magnitude),
+    reading .grad directly instead of running a separate forward/backward
+    probe pass. Must be called AFTER loss.backward() and BEFORE
+    optimizer.zero_grad(). Masked-out (mask=0) dimensions receive no
+    gradient (their contribution is multiplied by 0 in forward), so their
+    EMA naturally freezes at whatever it was when they were last active.
+    """
+    with torch.no_grad():
+        for name, wrapper in wrappers.items():
+            adapter = next(iter(wrapper.wrapped.lora_A.keys()))
+            a_weight = wrapper.wrapped.lora_A[adapter].weight
+            b_weight = wrapper.wrapped.lora_B[adapter].weight
+            rank = a_weight.shape[0]
+
+            if a_weight.grad is None or b_weight.grad is None:
+                continue
+
+            a_grad_sq = a_weight.grad.pow(2).sum(dim=1)
+            b_grad_sq = b_weight.grad.pow(2).sum(dim=0)
+            current = a_grad_sq + b_grad_sq
+
+            if name not in ema_state:
+                ema_state[name] = current.clone()
+            else:
+                ema_state[name] = beta * ema_state[name] + (1.0 - beta) * current
+
+    return {name: scores.clone() for name, scores in ema_state.items()}
+
+
+def compute_dimension_importance(
+    wrappers: Mapping[str, "MaskedLoraLinear"],
+) -> Dict[str, torch.Tensor]:
+    """For every wrapped module, score each rank dimension by the L2 norm
+    of its contribution to DeltaW = B @ A (i.e. norm of B's column i times
+    A's row i). This is a simple, training-signal-free importance proxy:
+    dimensions the model has learned large weights for are assumed more
+    important than ones that stayed near their (small, random-init)
+    starting values.
+    """
+    importance: Dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        for name, wrapper in wrappers.items():
+            adapter = next(iter(wrapper.wrapped.lora_A.keys()))
+            a_weight = wrapper.wrapped.lora_A[adapter].weight
+            b_weight = wrapper.wrapped.lora_B[adapter].weight
+            rank = a_weight.shape[0]
+            scores = torch.zeros(rank)
+            for i in range(rank):
+                a_row_norm = a_weight[i, :].norm(p=2)
+                b_col_norm = b_weight[:, i].norm(p=2)
+                scores[i] = (a_row_norm * b_col_norm).cpu()
+            importance[name] = scores
+    return importance
+
+
+def apply_global_budget_mask(
+    wrappers: Mapping[str, "MaskedLoraLinear"],
+    importance: Mapping[str, torch.Tensor],
+    target_total_units: int,
+) -> Dict[str, Any]:
+    """Given a per-dimension importance score for every wrapped module,
+    keep the target_total_units globally highest-scoring dimensions
+    active (mask=1) across ALL modules combined, and mask the rest to 0.
+    This is a global (not per-module) top-k selection, matching AdaLoRA's
+    own design: some modules may end up with all dimensions kept, others
+    with very few, depending on where the important signal concentrates.
+    """
+    all_scores = []
+    for name, scores in importance.items():
+        for i in range(scores.shape[0]):
+            all_scores.append((float(scores[i]), name, i))
+
+    all_scores.sort(key=lambda item: item[0], reverse=True)
+    keep_set = set((name, i) for _, name, i in all_scores[:target_total_units])
+
+    per_module_kept: Dict[str, int] = defaultdict(int)
+    with torch.no_grad():
+        for name, wrapper in wrappers.items():
+            rank = wrapper.mask.shape[0]
+            new_mask = torch.zeros(rank)
+            for i in range(rank):
+                if (name, i) in keep_set:
+                    new_mask[i] = 1.0
+                    per_module_kept[name] += 1
+            wrapper.mask.copy_(new_mask)
+
+    return {
+        "target_total_units": int(target_total_units),
+        "actual_total_kept": int(sum(per_module_kept.values())),
+        "per_module_kept": dict(per_module_kept),
+    }
+
+
+class MaskedLoraLinear(nn.Module):
+    """Wraps a PEFT LoRA Linear layer, inserting a learnable/adjustable
+    per-rank-dimension mask between A and B: result += B(mask * A(x)) *
+    scaling. The mask starts all-ones (a no-op, identical to standard
+    LoRA) and is externally set to 0/1 by the dynamic pruning schedule
+    during Phase 2 training.
+    """
+
+    def __init__(self, lora_linear_module):
+        super().__init__()
+        self.wrapped = lora_linear_module
+        adapter = next(iter(self.wrapped.lora_A.keys()))
+        rank = self.wrapped.lora_A[adapter].out_features
+        device = next(self.wrapped.parameters()).device
+        self.register_buffer("mask", torch.ones(rank, device=device))
+
+    def forward(self, x):
+        previous_dtype = x.dtype
+        result = self.wrapped._linear(x)
+        for active_adapter in self.wrapped.active_adapters:
+            if active_adapter not in self.wrapped.lora_A.keys():
+                continue
+            lora_A = self.wrapped.lora_A[active_adapter]
+            lora_B = self.wrapped.lora_B[active_adapter]
+            dropout = self.wrapped.lora_dropout[active_adapter]
+            scaling = self.wrapped.scaling[active_adapter]
+            x_cast = x.to(lora_A.weight.dtype)
+            a_out = lora_A(dropout(x_cast))
+            masked = a_out * self.mask.to(a_out.dtype)
+            result = result + lora_B(masked) * scaling
+        return result.to(previous_dtype)
+
+
+def wrap_model_with_masked_lora(model: nn.Module) -> Dict[str, "MaskedLoraLinear"]:
+    """Walk the model, replacing every PEFT LoRA Linear leaf module with a
+    MaskedLoraLinear wrapper (in place, via setattr on the parent module).
+    Returns a dict mapping canonical module name -> wrapper, for later
+    mask updates.
+    """
+    wrappers: Dict[str, MaskedLoraLinear] = {}
+    for raw_name, module in list(model.named_modules()):
+        if not (hasattr(module, "lora_A") and hasattr(module, "lora_B")):
+            continue
+        if isinstance(module, MaskedLoraLinear):
+            continue
+        parent_name, _, child_name = raw_name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        wrapper = MaskedLoraLinear(module)
+        setattr(parent, child_name, wrapper)
+        wrappers[canonical(raw_name)] = wrapper
+    return wrappers
+
+
+def dora_style_scores(
+    model: nn.Module,
+    names: Sequence[str],
+    costs: Mapping[str, int],
+) -> Dict[str, FisherStat]:
+    """Compute per-module importance using DoRA's own importance metric
+    (Mao et al., ACL 2024): for each module's LoRA update DeltaW = B @ A,
+    score_i is the fraction of DeltaW's Frobenius norm contributed by the
+    i-th rank component, averaged over all currently-active rank
+    components. This measures *how much of what has actually been
+    learned* lives in this module, rather than a pre-training gradient
+    sensitivity estimate -- it requires the module to already have a
+    non-trivial B (so it must be called on an already warmed-up model,
+    never on a freshly-initialized one where B=0 makes DeltaW=0).
+    """
+    modules_by_name = {
+        canonical(name): module
+        for name, module in model.named_modules()
+    }
+    raw_scores: Dict[str, float] = {}
+    with torch.no_grad():
+        for name in names:
+            module = modules_by_name[name]
+            a_weight, b_weight = lora_weights(module)
+            delta_w = b_weight.detach().float() @ a_weight.detach().float()
+            norm_w = delta_w.norm(p="fro") + EPS
+            rank = a_weight.shape[0]
+            per_rank_norms = []
+            for i in range(rank):
+                contribution = torch.outer(b_weight[:, i], a_weight[i, :])
+                per_rank_norms.append(float(contribution.norm(p="fro")))
+            mean_contribution_ratio = float(
+                np.mean(per_rank_norms) / float(norm_w.cpu())
+            )
+            raw_scores[name] = max(mean_contribution_ratio, EPS)
+
+    lcbs = {name: math.log(raw_scores[name] + EPS) for name in names}
+    scores = FisherMeasurer.balanced_scores(lcbs)
+
+    return {
+        name: FisherStat(
+            module_name=name,
+            per_rank_cost=costs[name],
+            fisher_values=[raw_scores[name]],
+            log_fisher_mean=lcbs[name],
+            log_fisher_se=0.0,
+            lcb=lcbs[name],
+            score=scores[name],
+            raw_score=scores[name],
+        )
+        for name in names
+    }
 
 
 def shrink_fisher_scores(
@@ -4009,6 +4297,482 @@ def final_train(
     )
 
 
+def dynamic_pruning_train(
+    args: argparse.Namespace,
+    tokenizer: Any,
+    train: Dataset,
+    official_dev: Dataset,
+    device: torch.device,
+    targets: Sequence[str],
+    initial_rank: int,
+    target_avg_rank: int,
+    hyperparameters: Mapping[str, Any],
+    scoring_method: str = "fisher",
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """v4.18 prototype: a genuine continuous dynamic-pruning training loop
+    (as opposed to the discrete-checkpoint v4.16 mechanism), modeled on
+    AdaLoRA's own design: every module starts at initial_rank (larger
+    than the target), and every `mask_update_interval` steps during
+    training, a global top-k selection (by learned-weight-norm
+    importance) prunes the lowest-scoring dimensions across ALL modules
+    combined, following a cubic budget-decay schedule from
+    initial_rank*num_modules down to target_avg_rank*num_modules.
+    Uses a hand-written training loop (not HF Trainer) so mask updates
+    can be safely interleaved between optimizer steps.
+    """
+    print(
+        "\n"
+        + "=" * 88
+        + "\n[v4.18] Dynamic pruning training (prototype)\n"
+        + "=" * 88
+    )
+
+    seed_all(args.seed)
+    _dp_start_time = time.perf_counter()
+
+    model = make_lora(
+        args.model_name,
+        args.task_name,
+        targets,
+        int(hyperparameters["lora_alpha"]),
+        float(hyperparameters["lora_dropout"]),
+        int(initial_rank),
+        None,
+        args.local_files_only,
+    ).to(device)
+
+    names, costs = discover_modules(model, targets)
+    wrappers = wrap_model_with_masked_lora(model)
+    print(f"Wrapped {len(wrappers)} modules at initial_rank={initial_rank}")
+
+    num_modules = len(wrappers)
+    initial_total_units = initial_rank * num_modules
+    target_total_units = target_avg_rank * num_modules
+
+    if args.full_train_epochs is None:
+        epochs = TASK_EPOCHS[args.task_name]
+    else:
+        epochs = int(args.full_train_epochs)
+    total_steps = math.ceil(len(train) / 16) * epochs
+
+    mask_update_interval = max(1, int(getattr(args, "mask_update_interval", 20)))
+
+    print(
+        f"total_steps={total_steps}, initial_units={initial_total_units}, "
+        f"target_units={target_total_units}, "
+        f"mask_update_interval={mask_update_interval}"
+    )
+
+    optimizer = make_optimizer(
+        model,
+        float(hyperparameters["learning_rate"]),
+        head_lr_multiplier=float(hyperparameters.get("head_lr_multiplier", 15.0)),
+        weight_decay=float(hyperparameters.get("weight_decay", 0.01)),
+    )
+    scheduler = get_cosine_schedule_with_warmup(
+        optimizer, max(1, int(total_steps * 0.06)), total_steps,
+    )
+
+    train_loader = loader(train, 16, True)
+    train_iter = iter(train_loader)
+    mask_update_log = []
+    last_mask_result = None
+    fisher_ema_state = {}
+    model.train()
+    for step in range(total_steps):
+        try:
+            batch = next(train_iter)
+        except StopIteration:
+            train_iter = iter(train_loader)
+            batch = next(train_iter)
+        inputs = tensor_batch(batch, device)
+        optimizer.zero_grad(set_to_none=True)
+        outputs = model(**inputs)
+        outputs.loss.backward()
+        if scoring_method == "random":
+            compute_random_dimension_importance(wrappers, fisher_ema_state, beta=0.9)
+        else:
+            compute_fisher_dimension_importance(wrappers, fisher_ema_state, beta=0.9)
+        torch.nn.utils.clip_grad_norm_(
+            [p for p in model.parameters() if p.requires_grad], 1.0,
+        )
+        optimizer.step()
+        scheduler.step()
+        if (step + 1) % mask_update_interval == 0 or step == total_steps - 1:
+            current_budget = budget_at_step(
+                step, total_steps, initial_total_units, target_total_units,
+            )
+            importance = dict(fisher_ema_state)
+            mask_result = apply_global_budget_mask(wrappers, importance, current_budget)
+            last_mask_result = mask_result
+            mask_update_log.append({"step": step, "budget": current_budget})
+            if (step + 1) % (mask_update_interval * 5) == 0:
+                print(f"  [step {step+1}/{total_steps}] budget={current_budget}, loss={float(outputs.loss):.4f}")
+
+    model.eval()
+    eval_loader = loader(official_dev, 64, False)
+    compute_metrics = metric_fn(args.task_name)
+    all_logits, all_labels = [], []
+    with torch.no_grad():
+        for batch in eval_loader:
+            inputs = tensor_batch(batch, device)
+            labels = inputs.pop("labels")
+            outputs = model(**inputs)
+            all_logits.append(outputs.logits.detach().cpu().numpy())
+            all_labels.append(labels.cpu().numpy())
+    logits = np.concatenate(all_logits, axis=0)
+    labels = np.concatenate(all_labels, axis=0)
+    metrics = compute_metrics(EvalPrediction(predictions=logits, label_ids=labels))
+    _dp_elapsed = time.perf_counter() - _dp_start_time
+    print(f"  [Timing] dynamic_pruning_train total: {_dp_elapsed:.1f}s ({_dp_elapsed/60:.1f} min)")
+
+    return model, {
+        "names": names,
+        "costs": costs,
+        "wrappers": wrappers,
+        "total_steps": total_steps,
+        "initial_total_units": initial_total_units,
+        "target_total_units": target_total_units,
+        "metrics": metrics,
+        "mask_update_log": mask_update_log,
+        "final_rank_allocation": last_mask_result["per_module_kept"] if last_mask_result else {},
+    }
+
+
+def dynamic_pruning_bo_search_free(
+    args: argparse.Namespace,
+    tokenizer: Any,
+    train_inner: Dataset,
+    dev_inner: Dataset,
+    train_full: Dataset,
+    official_dev: Dataset,
+    device: torch.device,
+    targets: Sequence[str],
+    n_trials: int = 10,
+) -> Tuple[Dict[str, Any], Any]:
+    """Variant of dynamic_pruning_bo_search with NO parameter penalty and
+    a wide target_avg_rank search range (1-8), to see what budget BO
+    naturally converges to when optimizing purely for score.
+    """
+    _, metric_key = task_metric(args.task_name)
+
+    def objective(trial: optuna.Trial) -> float:
+        target_avg_rank = trial.suggest_int("target_avg_rank", 1, 8)
+        initial_rank = trial.suggest_int(
+            "initial_rank", target_avg_rank + 1, target_avg_rank + 4
+        )
+        learning_rate = trial.suggest_float(
+            "learning_rate", 1e-5, 5e-4, log=True
+        )
+        lora_alpha = trial.suggest_int("lora_alpha", 16, 32)
+        lora_dropout = trial.suggest_float("lora_dropout", 0.05, 0.20)
+
+        trial_args = argparse.Namespace(
+            model_name=args.model_name,
+            task_name=args.task_name,
+            seed=args.seed,
+            local_files_only=args.local_files_only,
+            full_train_epochs=int(args.full_train_epochs),
+            mask_update_interval=20,
+        )
+        hyperparameters = {
+            "lora_alpha": lora_alpha,
+            "lora_dropout": lora_dropout,
+            "learning_rate": learning_rate,
+            "head_lr_multiplier": 15.0,
+            "weight_decay": 0.01,
+        }
+        shrunk_train_inner = train_inner.shuffle(seed=args.seed).select(
+            range(min(len(train_inner), max(64, len(train_inner) // 4)))
+        )
+        model, result = dynamic_pruning_train(
+            trial_args, tokenizer, shrunk_train_inner, dev_inner, device,
+            targets, initial_rank, target_avg_rank, hyperparameters,
+        )
+        raw_score = float(result["metrics"].get(metric_key.replace("eval_", ""), -1.0))
+
+        completed_scores = [
+            t.value for t in trial.study.trials
+            if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None
+        ]
+        if len(completed_scores) >= 3:
+            median_so_far = float(np.median(completed_scores))
+            spread = float(np.std(completed_scores)) + 1e-6
+            if raw_score < median_so_far - 3 * spread:
+                print(
+                    f"  [Failure detected] raw_score={raw_score:.4f} is >3 std "
+                    f"below median={median_so_far:.4f} -- applying penalty"
+                )
+                del model
+                clear_memory()
+                return raw_score - 1.0
+
+        del model
+        clear_memory()
+        return raw_score  # NO param penalty applied
+
+    study = optuna.create_study(direction="maximize")
+    study.optimize(objective, n_trials=n_trials)
+
+    best = study.best_trial
+    print(f"\n[Free-budget BO] best trial: {best.params}, score={best.value:.4f}")
+
+    final_hyperparameters = {
+        "lora_alpha": best.params["lora_alpha"],
+        "lora_dropout": best.params["lora_dropout"],
+        "learning_rate": best.params["learning_rate"],
+        "head_lr_multiplier": 15.0,
+        "weight_decay": 0.01,
+    }
+    final_args = argparse.Namespace(
+        model_name=args.model_name,
+        task_name=args.task_name,
+        seed=args.seed,
+        local_files_only=args.local_files_only,
+        full_train_epochs=args.full_train_epochs,
+        mask_update_interval=20,
+    )
+    model, result = dynamic_pruning_train(
+        final_args, tokenizer, train_full, official_dev, device,
+        targets, best.params["initial_rank"], best.params["target_avg_rank"],
+        final_hyperparameters,
+    )
+    return best.params, result
+
+
+def dynamic_pruning_bo_search_low_param(
+    args: argparse.Namespace,
+    tokenizer: Any,
+    train_inner: Dataset,
+    dev_inner: Dataset,
+    train_full: Dataset,
+    official_dev: Dataset,
+    device: torch.device,
+    targets: Sequence[str],
+    n_trials: int = 10,
+    scoring_method: str = "fisher",
+) -> Tuple[Dict[str, Any], Any]:
+    """Variant of dynamic_pruning_bo_search with reference_avg_rank=1
+    (instead of 2), pushing BO to prefer an even smaller parameter
+    budget than the DoRA-matched version, while still allowing it to
+    pick a larger rank if the score gain justifies the penalty.
+    """
+    _, metric_key = task_metric(args.task_name)
+
+    reference_avg_rank = 1
+    param_penalty_weight = 0.1
+
+    def objective(trial: optuna.Trial) -> float:
+        target_avg_rank = trial.suggest_int("target_avg_rank", 1, 4)
+        initial_rank = trial.suggest_int(
+            "initial_rank", target_avg_rank + 1, target_avg_rank + 4
+        )
+        learning_rate = trial.suggest_float(
+            "learning_rate", 1e-5, 5e-4, log=True
+        )
+        lora_alpha = trial.suggest_int("lora_alpha", 16, 32)
+        lora_dropout = trial.suggest_float("lora_dropout", 0.05, 0.20)
+
+        trial_args = argparse.Namespace(
+            model_name=args.model_name,
+            task_name=args.task_name,
+            seed=args.seed,
+            local_files_only=args.local_files_only,
+            full_train_epochs=int(args.full_train_epochs),
+            mask_update_interval=20,
+        )
+        hyperparameters = {
+            "lora_alpha": lora_alpha,
+            "lora_dropout": lora_dropout,
+            "learning_rate": learning_rate,
+            "head_lr_multiplier": 15.0,
+            "weight_decay": 0.01,
+        }
+        shrunk_train_inner = train_inner.shuffle(seed=args.seed).select(
+            range(min(len(train_inner), max(64, len(train_inner) // 4)))
+        )
+        model, result = dynamic_pruning_train(
+            trial_args, tokenizer, shrunk_train_inner, dev_inner, device,
+            targets, initial_rank, target_avg_rank, hyperparameters,
+            scoring_method=scoring_method,
+        )
+        raw_score = float(result["metrics"].get(metric_key.replace("eval_", ""), -1.0))
+
+        completed_scores = [
+            t.value for t in trial.study.trials
+            if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None
+        ]
+        if len(completed_scores) >= 3:
+            median_so_far = float(np.median(completed_scores))
+            spread = float(np.std(completed_scores)) + 1e-6
+            if raw_score < median_so_far - 3 * spread:
+                print(
+                    f"  [Failure detected] raw_score={raw_score:.4f} is >3 std "
+                    f"below median={median_so_far:.4f} -- applying penalty"
+                )
+                del model
+                clear_memory()
+                return raw_score - 1.0
+
+        relative_excess = max(0.0, (target_avg_rank - reference_avg_rank) / max(reference_avg_rank, 1))
+        penalized_score = raw_score - param_penalty_weight * relative_excess
+        del model
+        clear_memory()
+        return penalized_score
+
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=args.seed))
+    study.optimize(objective, n_trials=n_trials)
+
+    best = study.best_trial
+    print(f"\n[Low-param BO] best trial: {best.params}, score={best.value:.4f}")
+
+    final_hyperparameters = {
+        "lora_alpha": best.params["lora_alpha"],
+        "lora_dropout": best.params["lora_dropout"],
+        "learning_rate": best.params["learning_rate"],
+        "head_lr_multiplier": 15.0,
+        "weight_decay": 0.01,
+    }
+    final_args = argparse.Namespace(
+        model_name=args.model_name,
+        task_name=args.task_name,
+        seed=args.seed,
+        local_files_only=args.local_files_only,
+        full_train_epochs=args.full_train_epochs,
+        mask_update_interval=20,
+    )
+    model, result = dynamic_pruning_train(
+        final_args, tokenizer, train_full, official_dev, device,
+        targets, best.params["initial_rank"], best.params["target_avg_rank"],
+        final_hyperparameters,
+        scoring_method=scoring_method,
+    )
+    return best.params, result
+
+
+def dynamic_pruning_bo_search(
+    args: argparse.Namespace,
+    tokenizer: Any,
+    train_inner: Dataset,
+    dev_inner: Dataset,
+    train_full: Dataset,
+    official_dev: Dataset,
+    device: torch.device,
+    targets: Sequence[str],
+    n_trials: int = 10,
+) -> Tuple[Dict[str, Any], Any]:
+    """v4.18: BO search over dynamic-pruning hyperparameters (initial_rank,
+    target_avg_rank, learning_rate, lora_alpha, lora_dropout), using
+    dynamic_pruning_train on a smaller inner-train/inner-dev split for
+    each trial (cheap: ~1-2 min per trial per earlier timing), then a
+    final full-scale run with the best found config.
+    """
+    _, metric_key = task_metric(args.task_name)
+
+    reference_avg_rank = 2
+    param_penalty_weight = 0.1
+
+    def objective(trial: optuna.Trial) -> float:
+        target_avg_rank = trial.suggest_int("target_avg_rank", 1, 5)
+        initial_rank = trial.suggest_int(
+            "initial_rank", target_avg_rank + 1, target_avg_rank + 4
+        )
+        learning_rate = trial.suggest_float(
+            "learning_rate", 1e-5, 5e-4, log=True
+        )
+        lora_alpha = trial.suggest_int("lora_alpha", 16, 32)
+        lora_dropout = trial.suggest_float("lora_dropout", 0.05, 0.20)
+
+        # Use the SAME epoch count and budget-schedule proportions as the
+        # final full-scale run (not a shortened epoch count), so the
+        # cubic budget-decay schedule unfolds over the same *relative*
+        # fraction of training. Instead, shrink the wall-clock cost by
+        # using a smaller *sample* of train_inner (fewer steps per epoch,
+        # same number of epochs => same schedule shape, just compressed
+        # in absolute step count but not in relative timing).
+        trial_args = argparse.Namespace(
+            model_name=args.model_name,
+            task_name=args.task_name,
+            seed=args.seed,
+            local_files_only=args.local_files_only,
+            full_train_epochs=int(args.full_train_epochs),
+            mask_update_interval=20,
+        )
+        hyperparameters = {
+            "lora_alpha": lora_alpha,
+            "lora_dropout": lora_dropout,
+            "learning_rate": learning_rate,
+            "head_lr_multiplier": 15.0,
+            "weight_decay": 0.01,
+        }
+        shrunk_train_inner = train_inner.shuffle(seed=args.seed).select(
+            range(min(len(train_inner), max(64, len(train_inner) // 4)))
+        )
+        model, result = dynamic_pruning_train(
+            trial_args, tokenizer, shrunk_train_inner, dev_inner, device,
+            targets, initial_rank, target_avg_rank, hyperparameters,
+        )
+        raw_score = float(result["metrics"].get(metric_key.replace("eval_", ""), -1.0))
+
+        # Failure detection: if this trial's raw score is far below the
+        # median of all previously-completed trials in this same search
+        # (a sign of training divergence -- e.g. an unstable, too-high
+        # learning rate combined with a shifting budget schedule), apply
+        # a severe additional penalty so Optuna learns to avoid this
+        # region of hyperparameter space, rather than risk it being
+        # mistakenly selected as "best" due to inner-train/dev noise.
+        completed_scores = [
+            t.value for t in trial.study.trials
+            if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None
+        ]
+        if len(completed_scores) >= 3:
+            median_so_far = float(np.median(completed_scores))
+            spread = float(np.std(completed_scores)) + 1e-6
+            if raw_score < median_so_far - 3 * spread:
+                print(
+                    f"  [Failure detected] raw_score={raw_score:.4f} is >3 std "
+                    f"below median={median_so_far:.4f} of completed trials "
+                    f"-- likely training divergence, applying severe penalty"
+                )
+                del model
+                clear_memory()
+                return raw_score - 1.0
+
+        relative_excess = (target_avg_rank - reference_avg_rank) / max(reference_avg_rank, 1)
+        penalized_score = raw_score - param_penalty_weight * relative_excess
+        del model
+        clear_memory()
+        return penalized_score
+
+    study = optuna.create_study(direction="maximize")
+    study.optimize(objective, n_trials=n_trials)
+
+    best = study.best_trial
+    print(f"\n[Dynamic-pruning BO] best trial: {best.params}, score={best.value:.4f}")
+
+    final_hyperparameters = {
+        "lora_alpha": best.params["lora_alpha"],
+        "lora_dropout": best.params["lora_dropout"],
+        "learning_rate": best.params["learning_rate"],
+        "head_lr_multiplier": 15.0,
+        "weight_decay": 0.01,
+    }
+    final_args = argparse.Namespace(
+        model_name=args.model_name,
+        task_name=args.task_name,
+        seed=args.seed,
+        local_files_only=args.local_files_only,
+        full_train_epochs=args.full_train_epochs,
+        mask_update_interval=20,
+    )
+    model, result = dynamic_pruning_train(
+        final_args, tokenizer, train_full, official_dev, device,
+        targets, best.params["initial_rank"], best.params["target_avg_rank"],
+        final_hyperparameters,
+    )
+    return best.params, result
+
+
 def dump(
     path: Path,
     data: Mapping[str, Any],
@@ -4463,6 +5227,19 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    parser.add_argument(
+        "--enable_dora_style_scoring",
+        action="store_true",
+        help=(
+            "Use DoRA's own importance metric (actual weight-update "
+            "contribution ratio, computed from the warmed-up model's "
+            "B@A after warmup) for the initial Phase-0 allocation, "
+            "instead of the gradient-based Fisher probe. Requires "
+            "--warmup_steps > 0 (B must be non-zero). This isolates "
+            "whether the scoring signal itself -- not search budget or "
+            "probe timing -- is the bottleneck versus DoRA."
+        ),
+    )
     parser.add_argument(
         "--enable_ema_fisher_tracking",
         action="store_true",
